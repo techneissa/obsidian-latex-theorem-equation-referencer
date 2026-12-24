@@ -110,6 +110,7 @@ to the new format:
     onClose() {
         this.contentEl.empty();
         this.component.unload();
+        this.plugin.removeChild(this.component);
         
         // Clean up any remaining timers to prevent memory leaks
         for (const timer of this.timers) {

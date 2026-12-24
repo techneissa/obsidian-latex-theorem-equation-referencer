@@ -10,7 +10,7 @@ import { createTheoremCalloutPostProcessor } from 'theorem-callouts/renderer';
 import { createTheoremCalloutNumberingViewPlugin } from 'theorem-callouts/view-plugin';
 import { ContextSettingModal, TheoremCalloutModal } from 'settings/modals';
 import { createEquationNumberProcessor } from 'equations/reading-view';
-import { createEquationNumberPlugin } from 'equations/live-preview';
+import { createEquationNumberPlugin, registerEquationNumberIndexListener } from 'equations/live-preview';
 import { getMarkdownPreviewViewEl, getMarkdownSourceViewEl, isPluginOlderThan } from 'utils/obsidian';
 import { getProfile, staticifyEqNumber, insertDisplayMath, insertTheoremCallout, insertProof } from 'utils/plugin';
 import { MathIndexManager } from 'index/manager';
@@ -40,6 +40,8 @@ export default class CrossLinksPlugin extends Plugin {
 	lastHoverLinktext: string | null = null;
 	private filesNeedingRerender: Set<string> = new Set();
 	private debouncedForceRerender!: ReturnType<typeof debounce>;
+	private linkAutocomplete: LinkAutocomplete | null = null;
+	private closed = false;
 
 	async onload() {
 
@@ -102,6 +104,7 @@ export default class CrossLinksPlugin extends Plugin {
 		/** Editor Extensions */
 		this.editorExtensions = []
 		this.registerEditorExtension(this.editorExtensions);
+		registerEquationNumberIndexListener(this);
 		this.updateEditorExtensions();
 
 
@@ -124,13 +127,16 @@ export default class CrossLinksPlugin extends Plugin {
 		
 		/** Consolidated onLayoutReady - runs all initialization that needs layout to be ready */
 		this.app.workspace.onLayoutReady(async () => {
+			if (this.closed || !this.app.plugins.enabledPlugins.has(this.manifest.id)) return;
+
 			// Initialize index manager
 			await this.indexManager.initialize();
 
+			if (this.closed || !this.app.plugins.enabledPlugins.has(this.manifest.id)) return;
+
 			// Add MathLinks provider (optional)
 			try {
-				const mathLinksPlugin = this.app.plugins.getPlugin('mathlinks');
-				if (mathLinksPlugin) {
+				if (MathLinks.isPluginEnabled?.(this.app) || this.app.plugins.enabledPlugins.has('mathlinks')) {
 					this.addChild(
 						MathLinks.addProvider(this.app, (mathLinks) => new CleverefProvider(mathLinks, this))
 					);
@@ -138,6 +144,8 @@ export default class CrossLinksPlugin extends Plugin {
 			} catch (error) {
 				console.warn('Cross-Links: MathLinks plugin not available, clever referencing disabled');
 			}
+
+			if (this.closed) return;
 
 			// Add profile's tags as CSS classes
 			this.app.workspace.iterateRootLeaves((leaf) => {
@@ -263,13 +271,14 @@ export default class CrossLinksPlugin extends Plugin {
 	}
 
 	updateLinkAutocomplete() {
-		// reset editor suggest(s) registered by this plugin
-		const suggestManager = (this.app.workspace as any).editorSuggest;
-		for (const suggest of suggestManager.suggests) {
-			if (suggest instanceof LinkAutocomplete) suggestManager.removeSuggest(suggest);
+		// Reuse one EditorSuggest instance so settings changes don't stack registrations
+		if (this.linkAutocomplete) {
+			this.linkAutocomplete.setTriggers();
+			return;
 		}
 
-		this.registerEditorSuggest(new LinkAutocomplete(this));
+		this.linkAutocomplete = new LinkAutocomplete(this);
+		this.registerEditorSuggest(this.linkAutocomplete);
 	}
 
 	setProfileTagAsCSSClass(view: MarkdownView) {
@@ -385,37 +394,26 @@ export default class CrossLinksPlugin extends Plugin {
 	}
 
 	/**
-	 * Optimized force rerender that only re-renders leaves with math content
-	 * or specific files that need updating
+	 * Re-render markdown preview leaves.
+	 * - With no args and an empty mark set: refresh all open markdown leaves (settings/startup).
+	 * - With markForRerender / specificFiles: only those paths.
 	 */
 	forceRerender(specificFiles?: Set<string>) {
 		try {
-			// If we have specific files needing rerender, use those
-			const filesToRerender = specificFiles || this.filesNeedingRerender;
-			
-			// If no specific files and no files marked for rerender, skip
-			if (filesToRerender.size === 0) {
-				return;
-			}
+			const targeted =
+				specificFiles ??
+				(this.filesNeedingRerender.size > 0 ? this.filesNeedingRerender : null);
 
 			for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
 				const view = leaf.view as MarkdownView;
-				
-				// Skip if no file
 				if (!view.file) continue;
+				if (targeted && !targeted.has(view.file.path)) continue;
 
-				// Only rerender files that are marked for rerender or specifically requested
-				if (!filesToRerender.has(view.file.path)) {
-					continue;
-				}
-
-				// Rerender the preview mode
 				const state = view.getEphemeralState();
 				view.previewMode.rerender(true);
 				view.setEphemeralState(state);
 			}
 
-			// Clear the files needing rerender set
 			this.filesNeedingRerender.clear();
 		} catch (error) {
 			console.error("Cross-Links: Error in forceRerender:", error);
@@ -431,6 +429,7 @@ export default class CrossLinksPlugin extends Plugin {
 	}
 
 	onunload() {
+		this.closed = true;
 		// Clean up debounced function to prevent memory leaks
 		if (this.debouncedForceRerender) {
 			this.debouncedForceRerender.cancel();

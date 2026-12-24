@@ -34,6 +34,10 @@ export class MathSettingTab extends PluginSettingTab {
     display() {
         const { containerEl } = this;
         containerEl.empty();
+        // Recreate the component so repeated display() (e.g. Restore defaults)
+        // does not accumulate SettingsHelper children.
+        this.component.unload();
+        this.component = new Component();
         this.component.load();
         
         // Store original settings for change detection

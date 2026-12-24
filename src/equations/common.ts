@@ -29,15 +29,9 @@ export function replaceMathTag(displayMathEl: HTMLElement, equation: EquationBlo
 
     const taggedText = getMathTextWithTag(equation, settings.lineByLine);
     if (taggedText) {
-        // Clear MathJax's internal tracking of this element to prevent memory leaks
-        // when replacing content that contains typeset mathematics
+        // Clear MathJax's internal tracking before replacing previously typeset content
         // https://docs.mathjax.org/en/latest/web/typeset.html#updating-previously-typeset-content
-        if (typeof window !== 'undefined') {
-            const mathJax = (window as WindowWithMathJax).MathJax;
-            if (mathJax?.typesetClear) {
-                mathJax.typesetClear([displayMathEl]);
-            }
-        }
+        clearMathJaxTypeset(displayMathEl);
 
         const mjxContainerEl = renderMath(taggedText, true);
         if (equation.$printName !== null) {
@@ -48,6 +42,8 @@ export function replaceMathTag(displayMathEl: HTMLElement, equation: EquationBlo
             displayMathEl.removeAttribute('style');
         }
         displayMathEl.replaceChildren(...mjxContainerEl.childNodes);
+        // renderMath registers the temp wrapper — clear it after moving children out
+        clearMathJaxTypeset(mjxContainerEl);
     }
 }
 

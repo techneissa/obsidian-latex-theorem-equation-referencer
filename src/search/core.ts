@@ -10,6 +10,7 @@ import { getModifierNameInPlatform, openFileAndSelectPosition } from 'utils/obsi
 import { insertBlockIdIfNotExist, resolveSettings } from 'utils/plugin';
 import { MathSearchModal } from './modal';
 import { renderTextWithMath } from 'utils/render';
+import { clearMathJaxTypeset } from 'equations/common';
 
 
 export type ScoredMathBlock = { match: SearchResult, block: MathBlock };
@@ -115,15 +116,17 @@ export abstract class MathSearchCore {
         for (const id of ids) {
             const block = this.index.load(id) as MathBlock;
 
-            let text = `${block.$printName} ${block.$file}}`;
+            let text = `${block.$printName} ${block.$file}`;
 
             if (block.$type === "theorem") {
-                text += ` ${(block as TheoremCalloutBlock).$settings.type}`;
+                const theorem = block as TheoremCalloutBlock;
+                text += ` ${theorem.$settings.type}`;
                 if (this.plugin.extraSettings.searchLabel) {
                     const file = this.app.vault.getAbstractFileByPath(block.$file);
                     if (file instanceof TFile) {
-                        const resolvedSettings = resolveSettings((block as TheoremCalloutBlock).$settings, this.plugin, file);
-                        text += ` ${formatLabel(resolvedSettings) ?? ""}`
+                        const resolvedSettings = resolveSettings(theorem.$settings, this.plugin, file);
+                        // Pandoc labels live on $label, not in $settings
+                        text += ` ${formatLabel({ ...resolvedSettings, label: theorem.$label }) ?? ""}`
                     }
                 }
             } else if (block.$type === "equation") {
@@ -141,6 +144,8 @@ export abstract class MathSearchCore {
     }
 
     renderSuggestion(block: MathBlock, el: HTMLElement): void {
+        clearMathJaxTypeset(el);
+        el.empty();
         const baseEl = el.createDiv({ cls: "math-booster-search-item" });
         if (block.$printName) {
             const children = renderTextWithMath(block.$printName);
@@ -200,10 +205,12 @@ export abstract class MathSearchCore {
             const link = `[[${linktext}]]`
             const insertText = link + (settings.insertSpace ? " " : "");
             if (fileContainingBlock == file) {
+                // Only shift the trigger range when the inserted ^id is above the cursor.
+                const shift = block.$position.end < start.line ? lineAdded : 0;
                 editor.replaceRange(
                     insertText,
-                    { line: start.line + lineAdded, ch: start.ch },
-                    { line: end.line + lineAdded, ch: end.ch }
+                    { line: start.line + shift, ch: start.ch },
+                    { line: end.line + shift, ch: end.ch }
                 );
             } else {
                 editor.replaceRange(insertText, start, end);

@@ -28,8 +28,17 @@ export function toRomanLower(num: number): string {
 
 export const ALPH = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
+/** Bijective base-26 (Excel-style): 1→A … 26→Z, 27→AA (not BA). */
 export function toAlphUpper(num: number): string {
-    return (num - 1).toString(26).split("").map(str => ALPH[parseInt(str, 26)]).join("");
+    if (!Number.isFinite(num) || num < 1) return "";
+    let n = Math.floor(num);
+    let result = "";
+    while (n > 0) {
+        n--;
+        result = ALPH[n % 26] + result;
+        n = Math.floor(n / 26);
+    }
+    return result;
 }
 
 export function toAlphLower(num: number): string {
@@ -68,12 +77,12 @@ export function formatTitleWithoutSubtitle(plugin: CrossLinksPlugin, file: TFile
     return title;
 }
 
-export function formatTitle(plugin: CrossLinksPlugin, file: TFile, settings: ResolvedMathSettings, noTitleSuffix: boolean = false): string {
-    let title = formatTitleWithoutSubtitle(plugin, file, settings);
+export function formatTitle(plugin: CrossLinksPlugin, file: TFile, settings: ResolvedMathSettings, noTitleSuffix = false): string {
+    const title = formatTitleWithoutSubtitle(plugin, file, settings);
     return addSubTitle(title, settings, noTitleSuffix);
 }
 
-export function addSubTitle(mainTitle: string, settings: ResolvedMathSettings, noTitleSuffix: boolean = false) {
+export function addSubTitle(mainTitle: string, settings: ResolvedMathSettings, noTitleSuffix = false) {
     let title = mainTitle;
     if (settings.title) {
         title += ` (${settings.title})`;

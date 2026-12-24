@@ -40,12 +40,22 @@ function parseAtSignLink(codeEl: HTMLElement) {
     const next = codeEl.nextSibling;
     const afterNext = next?.nextSibling;
     const afterAfterNext = afterNext?.nextSibling;
-    if (afterNext) {
-        if (next.nodeType == Node.TEXT_NODE && next.textContent == "@"
-            && afterNext instanceof HTMLElement && afterNext.matches("a.original-internal-link")
-            && afterAfterNext instanceof HTMLElement && afterAfterNext.matches("a.mathLink-internal-link")) {
-            return { atSign: next, links: [afterNext, afterAfterNext] };
-        }
+    if (!(next && afterNext instanceof HTMLElement)) return;
+
+    if (next.nodeType !== Node.TEXT_NODE || next.textContent !== "@") return;
+
+    // MathLinks: original + styled clone
+    if (
+        afterNext.matches("a.original-internal-link")
+        && afterAfterNext instanceof HTMLElement
+        && afterAfterNext.matches("a.mathLink-internal-link")
+    ) {
+        return { atSign: next, links: [afterNext, afterAfterNext] };
+    }
+
+    // Without MathLinks: plain internal link after @
+    if (afterNext.matches("a.internal-link")) {
+        return { atSign: next, links: [afterNext] };
     }
 }
 
@@ -81,12 +91,14 @@ export class ProofRenderer extends MarkdownRenderChild {
         /**
          * `\begin{proof}`@[[<link to Theorem 1>]] => Proof of Theorem 1.
          */
-        if (this.atSignParseResult) {
-            const { atSign, links } = this.atSignParseResult;
+        const atSignParseResult = this.atSignParseResult ?? parseAtSignLink(this.containerEl);
+        if (atSignParseResult) {
+            const { atSign, links } = atSignParseResult;
             const newEl = createSpan({ cls: makeProofClasses(this.which, profile) });
             newEl.replaceChildren(profile.body.proof.linkedBeginPrefix, ...links, profile.body.proof.linkedBeginSuffix);
             this.containerEl.replaceWith(newEl);
             this.containerEl = newEl;
+            this.atSignParseResult = undefined;
             atSign.textContent = "";
             return;
         }

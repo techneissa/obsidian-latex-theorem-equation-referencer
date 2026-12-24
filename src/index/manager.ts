@@ -81,7 +81,11 @@ export class MathIndexManager extends Component {
     /** Initialize datacore by scanning persisted caches and all available files, and queueing parses as needed. */
     initialize() {
         // The metadata cache is updated on initial file index and file loads.
-        this.registerEvent(this.metadataCache.on("resolve", (file) => this.updateLinked(file)));
+        this.registerEvent(this.metadataCache.on("resolve", (file) => {
+            void this.updateLinked(file).catch((error) => {
+                console.error(`Cross-Links: Failed to update index for ${file.path}:`, error);
+            });
+        }));
         // Renames do not set off the metadata cache; catch these explicitly.
         this.registerEvent(this.vault.on("rename", this.rename, this));
 
@@ -89,12 +93,21 @@ export class MathIndexManager extends Component {
         this.registerEvent(
             this.vault.on("delete", async (file) => {
                 if (file instanceof TFile) {
+                    this.importer.invalidate(file.path);
                     await this.updateLinkedOnDeltion(file);
                 }
+                let settingsChanged = false;
                 if (file.path in this.plugin.settings) {
                     delete this.plugin.settings[file.path];
+                    settingsChanged = true;
                 }
-                this.plugin.excludedFiles.remove(file.path);
+                if (this.plugin.excludedFiles.includes(file.path)) {
+                    this.plugin.excludedFiles.remove(file.path);
+                    settingsChanged = true;
+                }
+                if (settingsChanged) {
+                    await this.plugin.saveSettings();
+                }
             })
         );
 
@@ -118,12 +131,25 @@ export class MathIndexManager extends Component {
                 }
                 
                 console.log('Cross-Links: Settings changed, re-indexing vault...');
-                // re-index the whole vault
-                const init = new MathIndexInitializer(this);
+                // Cancel any in-flight re-index so we don't race two initializers
+                if (this.initializer) {
+                    this.removeChild(this.initializer);
+                    this.initializer = undefined;
+                }
+                this.initialized = false;
+                this.index.clear();
+                const init = (this.initializer = new MathIndexInitializer(this));
                 init.finished().then(() => {
+                    this.initialized = true;
+                    this.initializer = undefined;
                     this.removeChild(init);
                     this.index.touch();
                     this.trigger("update", this.revision);
+                    this.trigger("index-initialized");
+                    safeMathLinksUpdate(this.app);
+                }).catch((err) => {
+                    if (String(err).includes("cancelled")) return;
+                    console.error("Cross-Links: Re-index failed:", err);
                 });
                 this.addChild(init);
             })
@@ -154,13 +180,23 @@ export class MathIndexManager extends Component {
     private async rename(file: TAbstractFile, oldPath: string) {
         if (!(file instanceof TFile)) return;
 
+        // Drop any in-flight import for the old path so it can't resurrect a ghost page
+        this.importer.invalidate(oldPath);
+
         const oldSettings = this.plugin.settings[oldPath];
         if (oldSettings) {
             this.plugin.settings[file.path] = structuredClone(oldSettings);
         }
         delete this.plugin.settings[oldPath];
-        this.plugin.excludedFiles.remove(oldPath);
-        this.plugin.excludedFiles.push(file.path);
+
+        // Only keep exclusion if the old path was actually excluded
+        const excludedIdx = this.plugin.excludedFiles.indexOf(oldPath);
+        if (excludedIdx !== -1) {
+            this.plugin.excludedFiles[excludedIdx] = file.path;
+        }
+
+        // Persist path updates so they survive reload
+        await this.plugin.saveSettings();
 
         // Delete the file at the old path, then request a reload at the new path.
         // This is less optimal than what can probably be done, but paths are used in a bunch of places
@@ -173,15 +209,31 @@ export class MathIndexManager extends Component {
 
     /** Queue a file for reloading; this is done asynchronously in the background and may take a few seconds. */
     public async reload(file: TFile): Promise<MarkdownPage> {
+        const requestPath = file.path;
         try {
             const result = await this.importer.import<ImportResult>(file);
+
+            // File may have been renamed/deleted while the worker ran
+            const stillThere = this.vault.getAbstractFileByPath(requestPath);
+            if (!(stillThere instanceof TFile) || stillThere.path !== file.path) {
+                throw new Error(`Import result discarded; file no longer at '${requestPath}'`);
+            }
 
             if (result.type === "error") {
                 console.error(`Cross-Links: Failed to import file '${file.name}':`, result.$error);
                 throw new Error(`Failed to import file '${file.name}: ${result.$error}`);
             } else if (result.type === "markdown") {
+                // Ensure the stored page path matches the request, not a renamed TFile.path
+                if (result.result.$path && result.result.$path !== requestPath) {
+                    result.result.$path = requestPath;
+                }
+
                 const parsed = MarkdownPage.from(result.result, (link) => {
                     try {
+                        // Same-note "#^id" links arrive with an empty path.
+                        if (!link.path && result.result.$path) {
+                            return link.withPath(result.result.$path);
+                        }
                         const rpath = this.metadataCache.getFirstLinkpathDest(link.path, result.result.$path!);
                         if (rpath) return link.withPath(rpath.path);
                         else return link;
@@ -204,7 +256,7 @@ export class MathIndexManager extends Component {
 
             throw new Error("Encountered unrecognized import result type: " + (result as any).type);
         } catch (error) {
-            console.error(`Cross-Links: Error reloading file ${file.path}:`, error);
+            console.error(`Cross-Links: Error reloading file ${requestPath}:`, error);
             throw error;
         }
     }
@@ -460,7 +512,9 @@ export class MathIndexInitializer extends Component {
 
             console.log('Cross-Links: Index initialization complete, updating names...');
             this.manager.vault.getMarkdownFiles().forEach((file) => this.manager.index.updateNames(file));
-            MathLinks.update(this.manager.app);
+            // Never call MathLinks.update bare — it throws when MathLinks is disabled
+            // and would leave initialization hanging forever.
+            safeMathLinksUpdate(this.manager.app);
 
             // All work is done, resolve.
             this.done.resolve({

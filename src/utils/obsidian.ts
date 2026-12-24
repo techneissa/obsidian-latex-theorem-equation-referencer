@@ -27,7 +27,7 @@ export function getAncestors(file: TAbstractFile): TAbstractFile[] {
     let ancestor: TAbstractFile | null = file;
     while (ancestor) {
         ancestors.push(ancestor);
-        if (file instanceof TFolder && file.isRoot()) {
+        if (ancestor instanceof TFolder && ancestor.isRoot()) {
             break;
         }
         ancestor = ancestor.parent;
@@ -44,17 +44,16 @@ export function isEqualToOrChildOf(file1: TAbstractFile, file2: TAbstractFile): 
         return true;
     }
     let ancestor = file1.parent;
-    while (true) {
+    while (ancestor) {
         if (ancestor == file2) {
             return true;
         }
-        if (ancestor) {
-            if (ancestor.isRoot()) {
-                return false;
-            }
-            ancestor = ancestor.parent
+        if (ancestor.isRoot()) {
+            return false;
         }
+        ancestor = ancestor.parent;
     }
+    return false;
 }
 
 export function getFile(app: App): TAbstractFile {

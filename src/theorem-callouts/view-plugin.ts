@@ -22,7 +22,13 @@ export const createTheoremCalloutNumberingViewPlugin = (plugin: CrossLinksPlugin
             const infos = view.state.field(plugin.theoremCalloutsField);
 
             for (const calloutEl of view.contentDOM.querySelectorAll<HTMLElement>('.callout.theorem-callout')) {
-                const pos = view.posAtDOM(calloutEl);
+                let pos: number;
+                try {
+                    pos = view.posAtDOM(calloutEl);
+                } catch {
+                    // DOM can be detached while closing/switching notes
+                    continue;
+                }
                 const iter = infos.iter(pos);
                 if (iter.from !== pos) continue; // insertion or deletion occured before this callout, and the posAtDom is out-dated for some reasons: do not update the theorem number
                 

@@ -77,7 +77,7 @@ class TheoremCalloutRenderer extends MarkdownRenderChild {
     /** Set to the linktext when this theorem callout is inside an embed or a hover page preview. */
     linktext: string | null = null;
     editButton: HTMLElement | null = null;
-    private updateTimers: number[] = [];
+    private updateTimer: number | null = null;
 
     constructor(
         containerEl: HTMLElement,
@@ -119,7 +119,7 @@ class TheoremCalloutRenderer extends MarkdownRenderChild {
         
         // Ensure cleanup on unload
         this.register(() => {
-            this.clearTimers();
+            this.clearTimer();
             this.removeEditButton();
             if (this.observer) {
                 this.observer.unload();
@@ -127,11 +127,11 @@ class TheoremCalloutRenderer extends MarkdownRenderChild {
         });
     }
 
-    private clearTimers() {
-        for (const timer of this.updateTimers) {
-            window.clearTimeout(timer);
+    private clearTimer() {
+        if (this.updateTimer !== null) {
+            window.clearTimeout(this.updateTimer);
+            this.updateTimer = null;
         }
-        this.updateTimers = [];
     }
 
     getPage(): MarkdownPage | null {
@@ -176,7 +176,7 @@ class TheoremCalloutRenderer extends MarkdownRenderChild {
         if (!info) {
             this.info = null;
             return
-        };
+        }
 
         if (!this.info || TheoremCalloutRenderer.areDifferentInfo(info, this.info)) {
             this.renderTitle(info, existingMainTitleEl);
@@ -189,7 +189,9 @@ class TheoremCalloutRenderer extends MarkdownRenderChild {
         // In embeds or hover popover, we can get an incorrect TheoremCalloutBlock because 
         // MarkdownPostProcessorContext.getSectionInfo() returns incorrect line numbers.
         // So we have to correct it manually.
-        const timer = window.setTimeout(() => {
+        this.clearTimer();
+        this.updateTimer = window.setTimeout(() => {
+            this.updateTimer = null;
             // hover editor has no problem with line numbers, so there is no job to do!
             if (this.containerEl.closest('.hover-popover.hover-editor')) return;
 
@@ -198,9 +200,7 @@ class TheoremCalloutRenderer extends MarkdownRenderChild {
                 block = update.block;
                 this.info = info = update.info;
             }
-
         });
-        this.updateTimers.push(timer);
     }
 
     correctEmbedOrHoverPagePreview(block: (TheoremCalloutInfo & { blockId?: string }) | null, info: TheoremCalloutInfo) {
@@ -233,12 +233,11 @@ class TheoremCalloutRenderer extends MarkdownRenderChild {
             const { file, subpathResult: result } = resolveLinktext(this.app, linktext, this.context.sourcePath) ?? {};
             if (!file || !result) return;
 
+            const page = this.index.load(file.path);
+            if (!MarkdownPage.isMarkdownPage(page)) return;
+
             if (result.type === 'block') {
                 if (result.block.id !== block?.blockId) {
-
-                    const page = this.getPage();
-                    if (!page) return;
-
                     const _block = page.$blocks.get(result.block.id);
                     if (TheoremCalloutBlock.isTheoremCalloutBlock(_block)) {
                         info = block = this.blockToInfo(_block);
@@ -249,8 +248,8 @@ class TheoremCalloutRenderer extends MarkdownRenderChild {
                     }
                 }
             } else if (result.type === 'heading') {
-                const _block = this.findTheoremCalloutBlock(result.start.line);
-                if (_block) {
+                const _block = page.getBlockByLineNumber(result.start.line);
+                if (TheoremCalloutBlock.isTheoremCalloutBlock(_block)) {
                     info = block = this.blockToInfo(_block);
                     if (!this.info || TheoremCalloutRenderer.areDifferentInfo(info, this.info)) {
                         this.renderTitle(info);
@@ -347,7 +346,8 @@ class TheoremCalloutRenderer extends MarkdownRenderChild {
 
     renderTitle(info: TheoremCalloutInfo, existingMainTitleEl?: HTMLElement | null) {
         const titleInner = this.containerEl.querySelector<HTMLElement>('.callout-title-inner');
-        if (!titleInner) throw Error(`${this.plugin.manifest.name}: Failed to find the title element of a theorem callout.`);
+        // Themes/canvas/partial DOM can omit this node — fail soft instead of crashing render.
+        if (!titleInner) return;
 
         const newMainTitleEl = createSpan({
             text: info.theoremMainTitle,
@@ -465,7 +465,9 @@ class TheoremCalloutRenderer extends MarkdownRenderChild {
     }
 
     static areDifferentInfo(info1: TheoremCalloutInfo, info2: TheoremCalloutInfo) {
-        return info1.theoremMainTitle !== info2.theoremMainTitle;
+        return info1.theoremMainTitle !== info2.theoremMainTitle
+            || info1.titleSuffix !== info2.titleSuffix
+            || info1.theoremSubtitleEl?.textContent !== info2.theoremSubtitleEl?.textContent;
     }
 }
 

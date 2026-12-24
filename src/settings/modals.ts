@@ -10,6 +10,8 @@ import { resolveSettings } from 'utils/plugin';
 
 abstract class MathSettingModal<SettingsType> extends Modal {
     settings!: SettingsType;
+    /** Owns ephemeral DOM listeners so they don't stack on the plugin. */
+    private lifecycle = new Component();
 
     constructor(
         app: App,
@@ -19,7 +21,13 @@ abstract class MathSettingModal<SettingsType> extends Modal {
         super(app);
     }
 
+    onOpen(): void {
+        this.lifecycle.load();
+    }
+
     onClose(): void {
+        this.lifecycle.unload();
+        this.lifecycle = new Component();
         this.contentEl.empty();
     }
 
@@ -47,7 +55,9 @@ abstract class MathSettingModal<SettingsType> extends Modal {
                  * 'keydown' causes a serious inconvenience at least for Japanese users.
                  * See https://qiita.com/ledsun/items/31e43a97413dd3c8e38e
                  */
-                this.plugin.registerDomEvent(textbox, "keypress", (event) => {
+                // Bind to the modal lifecycle, not the plugin, so listeners
+                // don't accumulate across modal opens.
+                this.lifecycle.registerDomEvent(textbox, "keypress", (event: KeyboardEvent) => {
                     if (event.key === "Enter") {
                         (button as HTMLElement).click();
                     }
@@ -83,6 +93,7 @@ export class TheoremCalloutModal extends MathSettingModal<MathSettings> {
     }
 
     onOpen(): void {
+        super.onOpen();
         this.settings = this.currentCalloutSettings ?? {} as MathSettings;
         const { contentEl } = this;
         contentEl.empty();
@@ -133,6 +144,7 @@ export class ContextSettingModal extends MathSettingModal<MathContextSettings> {
     }
 
     onOpen(): void {
+        super.onOpen();
         const { contentEl } = this;
         contentEl.empty();
         this.component.load();

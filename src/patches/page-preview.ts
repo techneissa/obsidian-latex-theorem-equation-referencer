@@ -12,8 +12,17 @@ export const patchPagePreview = (plugin: CrossLinksPlugin) => {
         (app.workspace as any).on('hover-link', (event: any) => {
             // Store the linktext for use in preview rendering
             if (event && typeof event === 'object' && 'linktext' in event) {
-                plugin.lastHoverLinktext = event.linktext;
+                plugin.lastHoverLinktext = event.linktext ?? null;
             }
         })
     );
+
+    // Clear stale hover linktext when all hover popovers are gone
+    const observer = new MutationObserver(() => {
+        if (!document.querySelector('.hover-popover')) {
+            plugin.lastHoverLinktext = null;
+        }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    plugin.register(() => observer.disconnect());
 }

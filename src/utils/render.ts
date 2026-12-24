@@ -42,7 +42,14 @@ export function renderTextWithMath(source: string): (HTMLElement | string)[] {
  */
 export async function renderMarkdown(markdown: string, sourcePath: string, component: Component): Promise<NodeList | undefined> {
     const el = createSpan();
-    await MarkdownRenderer.renderMarkdown(markdown, el, sourcePath, component);
+    // Component subclasses used here (Plugin / MarkdownRenderChild) always have `app`
+    const app = (component as Component & { app?: import("obsidian").App }).app;
+    if (app && typeof MarkdownRenderer.render === "function") {
+        await MarkdownRenderer.render(app, markdown, el, sourcePath, component);
+    } else {
+        // Fallback for older Obsidian builds
+        await MarkdownRenderer.renderMarkdown(markdown, el, sourcePath, component);
+    }
     for (const child of el.children) {
         if (child.tagName == "P") {
             return child.childNodes;

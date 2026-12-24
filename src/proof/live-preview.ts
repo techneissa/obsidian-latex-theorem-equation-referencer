@@ -10,6 +10,7 @@ import { Profile } from 'settings/profile';
 import { renderMarkdown } from 'utils/render';
 import { resolveSettings } from 'utils/plugin';
 import { makeProofClasses, makeProofElement } from './common';
+import { clearMathJaxTypeset } from 'equations/common';
 
 export const INLINE_CODE = "inline-code";
 export const LINK_BEGIN = "formatting-link_formatting-link-start";
@@ -19,6 +20,7 @@ export const LINK_END = "formatting-link_formatting-link-end";
 
 abstract class ProofWidget extends WidgetType {
     containerEl: HTMLElement | null;
+    protected destroyed = false;
 
     constructor(public plugin: CrossLinksPlugin, public profile: Profile) {
         super();
@@ -34,6 +36,15 @@ abstract class ProofWidget extends WidgetType {
     }
 
     abstract initDOM(): HTMLElement;
+
+    destroy(dom: HTMLElement): void {
+        this.destroyed = true;
+        if (this.containerEl) {
+            clearMathJaxTypeset(this.containerEl);
+            this.containerEl = null;
+        }
+        clearMathJaxTypeset(dom);
+    }
 
     ignoreEvent(event: Event): boolean {
         // the DOM element won't respond to clicks without this
@@ -73,7 +84,9 @@ class BeginProofWidget extends ProofWidget {
 
     static async renderDisplay(el: HTMLElement, display: string, sourcePath: string, plugin: CrossLinksPlugin) {
         const children = await renderMarkdown(display, sourcePath, plugin);
-        if (children) {
+        // Widget may have been destroyed while markdown was rendering
+        if (children && el.isConnected) {
+            clearMathJaxTypeset(el);
             el.replaceChildren(...children);
         }
     }

@@ -12,11 +12,12 @@ import { replaceMathTag } from './common';
 import { DEFAULT_SETTINGS, MathContextSettings } from 'settings/settings';
 
 
-export function createEquationNumberPlugin(plugin: CrossLinksPlugin) {
+/** Stable effect so ViewPlugins still recognize index-driven updates after extension rebuilds. */
+export const forceEquationNumberUpdateEffect = StateEffect.define<null>();
 
-    const { app, indexManager: { index } } = plugin;
-
-    const forceUpdateEffect = StateEffect.define<null>();
+/** Register once — updateEditorExtensions() rebuilds CM extensions and must not stack listeners. */
+export function registerEquationNumberIndexListener(plugin: CrossLinksPlugin) {
+    const { app } = plugin;
 
     plugin.registerEvent(plugin.indexManager.on('index-updated', (file) => {
         app.workspace.iterateAllLeaves((leaf) => {
@@ -25,15 +26,20 @@ export function createEquationNumberPlugin(plugin: CrossLinksPlugin) {
                 && leaf.view.file?.path === file.path
                 && leaf.view.getMode() === 'source'
             ) {
-                leaf.view.editor.cm?.dispatch({ effects: forceUpdateEffect.of(null) });
+                leaf.view.editor.cm?.dispatch({ effects: forceEquationNumberUpdateEffect.of(null) });
             }
         });
     }));
+}
+
+export function createEquationNumberPlugin(plugin: CrossLinksPlugin) {
+    const { indexManager: { index } } = plugin;
 
     return ViewPlugin.fromClass(class implements PluginValue {
         file: TFile | null;
         page: MarkdownPage | null;
         settings: Required<MathContextSettings>;
+        private destroyed = false;
 
         constructor(view: EditorView) {
             this.file = view.state.field(editorInfoField).file;
@@ -65,20 +71,26 @@ export function createEquationNumberPlugin(plugin: CrossLinksPlugin) {
         }
 
         update(update: ViewUpdate) {
+            if (this.destroyed) return;
             if (!this.file) this.updateFile(update.state);
             if (!this.file) return;
 
-            if (update.transactions.some(tr => tr.effects.some(effect => effect.is(forceUpdateEffect)))) {
+            if (update.transactions.some(tr => tr.effects.some(effect => effect.is(forceEquationNumberUpdateEffect)))) {
                 // index updated
                 this.settings = resolveSettings(undefined, plugin, this.file);
-                this.updatePage(this.file).then((updatedPage) => this.updateEquationNumber(update.view, updatedPage))
+                this.updatePage(this.file).then((updatedPage) => {
+                    if (!this.destroyed) this.updateEquationNumber(update.view, updatedPage);
+                })
             } else if (update.geometryChanged) {
                 if (this.page) this.updateEquationNumber(update.view, this.page);
-                else this.updatePage(this.file).then((updatedPage) => this.updateEquationNumber(update.view, updatedPage));
+                else this.updatePage(this.file).then((updatedPage) => {
+                    if (!this.destroyed) this.updateEquationNumber(update.view, updatedPage);
+                });
             }
         }
 
         async updateEquationNumber(view: EditorView, page: MarkdownPage) {
+            if (this.destroyed) return;
             const mjxContainerElements = view.contentDOM.querySelectorAll<HTMLElement>(':scope > .cm-embed-block.math > mjx-container.MathJax[display="true"]');
 
             for (const mjxContainerEl of mjxContainerElements) {
@@ -112,6 +124,7 @@ export function createEquationNumberPlugin(plugin: CrossLinksPlugin) {
         }
 
         destroy() {
+            this.destroyed = true;
             // I don't know if this is really necessary, but just in case...
             finishRenderMath();
         }

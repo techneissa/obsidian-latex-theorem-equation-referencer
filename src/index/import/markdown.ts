@@ -208,7 +208,12 @@ export function markdownImport(
 
     const links: Link[] = [];
     for (let linkdef of metadata.links ?? []) {
-        const link = Link.infer(linkdef.link);
+        let link = Link.infer(linkdef.link);
+        // Same-note links are stored as "#^id" / "#Heading" with an empty path.
+        // Normalize to this file so backlink matching can find them.
+        if (!link.path) {
+            link = link.withPath(path);
+        }
         const line = linkdef.position.start.line;
         addLink(links, link);
 
@@ -228,7 +233,10 @@ export function markdownImport(
 
     // Frontmatter links are only assigned to the page.
     for (const linkdef of metadata.frontmatterLinks ?? []) {
-        const link = Link.infer(linkdef.link, false, linkdef.displayText);
+        let link = Link.infer(linkdef.link, false, linkdef.displayText);
+        if (!link.path) {
+            link = link.withPath(path);
+        }
         addLink(links, link);
     }
 

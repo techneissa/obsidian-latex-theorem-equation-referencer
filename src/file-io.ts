@@ -74,7 +74,8 @@ export class NonActiveNoteIO extends FileIO {
 
     async setRange(position: Pos, text: string): Promise<void> {
         this.plugin.app.vault.process(this.file, (data: string): string => {
-            return data.slice(0, position.start.offset) + text + data.slice(position.end.offset + 1, data.length);
+            // Obsidian Pos.end.offset is exclusive — do not add 1
+            return data.slice(0, position.start.offset) + text + data.slice(position.end.offset);
         })
     }
 

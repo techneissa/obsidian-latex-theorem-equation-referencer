@@ -68,7 +68,7 @@ function preprocessForPdfExport(plugin: CrossLinksPlugin, el: HTMLElement, ctx: 
 export class EquationNumberRenderer extends MarkdownRenderChild {
     app: App
     index: MathIndex;
-    private updateTimers: number[] = [];
+    private updateTimer: number | null = null;
 
     constructor(containerEl: HTMLElement, public plugin: CrossLinksPlugin, public file: TFile, public context: MarkdownPostProcessorContext) {
         // containerEl, currentEL are mjx-container.MathJax elements
@@ -77,16 +77,22 @@ export class EquationNumberRenderer extends MarkdownRenderChild {
         this.index = this.plugin.indexManager.index;
 
         this.registerEvent(this.plugin.indexManager.on("index-initialized", () => {
-            const timer = window.setTimeout(() => this.update());
-            this.updateTimers.push(timer);
+            this.scheduleUpdate();
         }));
     
         this.registerEvent(this.plugin.indexManager.on("index-updated", (file) => {
-            const timer = window.setTimeout(() => {
-                if (file.path === this.file.path) this.update();
-            });
-            this.updateTimers.push(timer);
+            if (file.path === this.file.path) this.scheduleUpdate();
         }));
+    }
+
+    private scheduleUpdate() {
+        if (this.updateTimer !== null) {
+            window.clearTimeout(this.updateTimer);
+        }
+        this.updateTimer = window.setTimeout(() => {
+            this.updateTimer = null;
+            this.update();
+        });
     }
 
     getEquationCache(lineOffset: number = 0): EquationBlock | null {
@@ -102,16 +108,14 @@ export class EquationNumberRenderer extends MarkdownRenderChild {
     }
 
     async onload() {
-        const timer = window.setTimeout(() => this.update());
-        this.updateTimers.push(timer);
+        this.scheduleUpdate();
     }
 
     onunload() {
-        // Clear any pending timers to prevent memory leaks
-        for (const timer of this.updateTimers) {
-            window.clearTimeout(timer);
+        if (this.updateTimer !== null) {
+            window.clearTimeout(this.updateTimer);
+            this.updateTimer = null;
         }
-        this.updateTimers = [];
         
         // I don't know if this is really necessary, but just in case...
         finishRenderMath();

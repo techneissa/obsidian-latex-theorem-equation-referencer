@@ -52,7 +52,8 @@ export class CleverefProvider extends MathLinks.Provider {
             // handle heading links
             // just ignore (return null) if we don't need to perform any particular processing
             if (path && page.$refName) {
-                return processedPath + ' > ' + subpath;
+                const heading = subpath.replace(/^#/, '');
+                return processedPath + ' > ' + heading;
             }
         }
 

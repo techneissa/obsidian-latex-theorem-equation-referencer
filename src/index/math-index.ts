@@ -319,6 +319,8 @@ export class MathIndex {
 
         const page = this.load(file.path);
         if (MarkdownPage.isMarkdownPage(page)) {
+            // Always clear first so removing/changing the main theorem doesn't leave a stale note link.
+            page.$refName = undefined;
             if (mainTheorem) {
                 const resolvedSettings = Object.assign({}, settings, mainTheorem.$settings);
                 (resolvedSettings as ResolvedMathSettings)._index = mainTheorem.$index;
