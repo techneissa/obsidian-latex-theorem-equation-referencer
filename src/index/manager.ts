@@ -1,5 +1,4 @@
 import { Component, EventRef, Events, TAbstractFile, TFile } from "obsidian";
-import * as MathLinks from "obsidian-mathlinks";
 
 import CrossLinksPlugin from "main";
 import { iterDescendantFiles } from "utils/obsidian";
@@ -23,9 +22,10 @@ export class MathIndexManager extends Component {
     private queue: Set<string> = new Set();
     /** Paths of the notes whose theorem/equation numbers have to be computed again. */
     private outdatedNames: Set<string> = new Set();
+    /** Paths of the notes in which a link has been added or removed. */
+    private changedLinks: Set<string> = new Set();
     private isRunning = false;
     private isClosed = false;
-    private waiting: (() => void)[] = [];
     private excludeExampleCallout: boolean;
 
     constructor(public plugin: CrossLinksPlugin) {
@@ -63,7 +63,6 @@ export class MathIndexManager extends Component {
     onunload() {
         this.isClosed = true;
         this.queue.clear();
-        this.waiting.splice(0).forEach((resolve) => resolve());
     }
 
     /** Queue a note for indexing. */
@@ -71,12 +70,6 @@ export class MathIndexManager extends Component {
         if (!(file instanceof TFile) || file.extension !== "md") return;
         this.queue.add(file.path);
         this.run();
-    }
-
-    /** Resolves when all notes queued so far have been indexed. */
-    whenIdle(): Promise<void> {
-        if (!this.isRunning || this.isClosed) return Promise.resolve();
-        return new Promise((resolve) => this.waiting.push(resolve));
     }
 
     private indexVault() {
@@ -136,7 +129,6 @@ export class MathIndexManager extends Component {
             }
         } finally {
             this.isRunning = false;
-            this.waiting.splice(0).forEach((resolve) => resolve());
         }
     }
 
@@ -161,6 +153,9 @@ export class MathIndexManager extends Component {
                 return destination ? link.withPath(destination.path) : link;
             }
         );
+
+        const oldLinks = this.index.getMarkdownPage(file.path)?.$links ?? [];
+        if (oldLinks.map(String).join() !== page.$links.map(String).join()) this.changedLinks.add(file.path);
 
         this.addLinkedNotes(file.path); // the notes that were linked to before
         this.index.store(page, (page, store) => {
@@ -188,18 +183,25 @@ export class MathIndexManager extends Component {
             if (!(file instanceof TFile)) continue;
             const areLinksOutdated = this.tryUpdateNames(file);
             this.trigger("index-updated", file);
-            if (areLinksOutdated) this.updateMathLinks(file);
+            if (areLinksOutdated) this.plugin.mathLinks.updateLinksTo(file);
         }
+        // Do this last, when the destinations of the links have got their names
+        for (const path of this.changedLinks) {
+            const file = this.plugin.app.vault.getAbstractFileByPath(path);
+            if (file instanceof TFile) this.plugin.mathLinks.updateLinksIn(file);
+        }
+        this.changedLinks.clear();
         this.trigger("update", this.revision);
     }
 
     private updateAllNames() {
         this.outdatedNames.clear();
+        this.changedLinks.clear();
         this.index.touch();
         for (const file of this.plugin.app.vault.getMarkdownFiles()) this.tryUpdateNames(file);
         this.trigger("update", this.revision);
         this.trigger("index-initialized");
-        this.updateMathLinks();
+        this.plugin.mathLinks.updateLinksTo();
     }
 
     private tryUpdateNames(file: TFile): boolean {
@@ -208,16 +210,6 @@ export class MathIndexManager extends Component {
         } catch (error) {
             console.error(`${this.plugin.manifest.name}: Failed to number theorems and equations in ${file.path}:`, error);
             return false;
-        }
-    }
-
-    private updateMathLinks(file?: TFile) {
-        const { app } = this.plugin;
-        if (!app.plugins.plugins.mathlinks) return; // not installed or not loaded yet
-        try {
-            MathLinks.update(app, file);
-        } catch (error) {
-            console.warn(`${this.plugin.manifest.name}: Failed to update MathLinks:`, error);
         }
     }
 

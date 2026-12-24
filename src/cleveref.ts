@@ -30,7 +30,7 @@ export class CleverefProvider extends MathLinks.Provider {
         // only path, no subpath: return page.$refName if it exists, otherwise there's nothing to do
         if (!subpath) return page.$refName ?? null;
 
-        const processedPath = path ? page.$refName ?? path : '';
+        const processedPath = path ? page.$refName ?? targetFile.basename : '';
 
         // subpath resolution failed, do nothing
         if (targetSubpathResult === null) return null;

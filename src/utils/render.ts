@@ -1,15 +1,69 @@
 import { App, Component, MarkdownRenderer, finishRenderMath, renderMath } from "obsidian";
 
+/** Rendered math by its source, from the least to the most recently used. Suggestions show the same math again and again. */
+const cache: Map<string, HTMLElement> = new Map();
+const CACHE_SIZE = 300;
+
+/** Work on rendering for this long at a time, to keep typing and scrolling smooth. */
+const TIME_SLICE_MS = 6;
+let usedTime = 0;
+let queue: { el: HTMLElement, source: string }[] = [];
+let timer: number | null = null;
+
 /** Render math, or show its source if MathJax can't render it (e.g. because it is not loaded yet). */
 export function tryRenderMath(source: string, display: boolean): HTMLElement {
-    try {
-        const el = renderMath(source, display);
+    const key = (display ? "$$" : "$") + source;
+    let el = cache.get(key);
+    if (!el) {
+        try {
+            el = renderMath(source, display);
+        } catch {
+            return createSpan({ text: source });
+        }
         // Loads the styles for the characters used above. Obsidian combines the calls made in a short period.
         finishRenderMath();
-        return el;
-    } catch {
-        return createSpan({ text: source });
     }
+    cache.delete(key);
+    cache.set(key, el);
+    if (cache.size > CACHE_SIZE) cache.delete(cache.keys().next().value!);
+    return el.cloneNode(true) as HTMLElement;
+}
+
+/**
+ * Render display math into an element that is part of a long list.
+ * If the list takes too long, the source is shown first, and the math follows as soon as there is time.
+ */
+export function renderMathInList(el: HTMLElement, source: string) {
+    if (cache.has("$$" + source) || usedTime < TIME_SLICE_MS) {
+        const start = performance.now();
+        el.replaceChildren(tryRenderMath(source, true));
+        usedTime += performance.now() - start;
+    } else {
+        el.setText(source);
+        queue.push({ el, source });
+    }
+    timer ??= window.setTimeout(renderQueue);
+}
+
+function renderQueue() {
+    timer = null;
+    usedTime = 0;
+    // Skip the items of a list that has been replaced in the meantime
+    queue = queue.filter(({ el }) => el.isConnected);
+    while (queue.length && usedTime < TIME_SLICE_MS) {
+        const { el, source } = queue.shift()!;
+        const start = performance.now();
+        el.replaceChildren(tryRenderMath(source, true));
+        usedTime += performance.now() - start;
+    }
+    if (queue.length) timer = window.setTimeout(renderQueue);
+}
+
+export function clearRenderedMath() {
+    if (timer !== null) window.clearTimeout(timer);
+    timer = null;
+    queue = [];
+    cache.clear();
 }
 
 /** Obsidian's renderMath can't handle a text with math in it, such as "$\\sqrt{x}$ is a square root". */

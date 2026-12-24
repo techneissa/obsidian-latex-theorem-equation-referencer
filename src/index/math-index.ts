@@ -6,7 +6,7 @@ import { Link } from 'index/expression/link';
 import { EquationBlock, MarkdownPage, MathBlock, TheoremCalloutBlock } from './typings/markdown';
 
 import CrossLinksPlugin from 'main';
-import { CONVERTER, formatTitle, formatTitleWithoutSubtitle, getEqNumberPrefix } from 'utils/format';
+import { CONVERTER, formatLabel, formatTitle, formatTitleWithoutSubtitle, getEqNumberPrefix } from 'utils/format';
 import { resolveSettings } from 'utils/plugin';
 import { ResolvedMathSettings, TheoremRefFormat } from 'settings/settings';
 
@@ -224,6 +224,8 @@ export class MathIndex {
                 block.$theoremMainTitle = formatTitleWithoutSubtitle(this.plugin, file, resolvedSettings);
                 block.$refName = this.formatMathLink(file, resolvedSettings, "refFormat");
                 block.$titleSuffix = settings.titleSuffix;
+                const label = this.plugin.extraSettings.searchLabel ? formatLabel({ ...resolvedSettings, label: block.$label }) : undefined;
+                block.$searchText = [block.$printName, block.$file, block.$settings.type, label].filter(Boolean).join(" ");
             } else if (EquationBlock.isEquationBlock(block)) {
                 // Equation numbers start at settings.eqNumberInit, and are incremented by 1
                 // for each equation block that doesn't have a manual tag (i.e. \tag{...}) but
@@ -238,6 +240,7 @@ export class MathIndex {
                     equationCount++;
                 }
                 block.$printName = printName;
+                block.$searchText = [printName, block.$file, block.$mathText].filter(Boolean).join(" ");
                 block.$refName = printName !== null ? settings.eqRefPrefix + printName + settings.eqRefSuffix : null;
             }
         }

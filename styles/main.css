@@ -24,6 +24,17 @@
     color: var(--text-faint);
 }
 
+.cross-links-suggestion-math {
+    color: var(--text-muted);
+    overflow-x: auto;
+}
+
+.cross-links-suggestion-math > mjx-container[display="true"] {
+    color: var(--text-normal);
+    margin: var(--size-4-1) 0 !important;
+    text-align: left !important;
+}
+
 .math-booster-backlink-modal {
     width: var(--file-line-width);
 }

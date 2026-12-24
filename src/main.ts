@@ -1,12 +1,10 @@
 import { MarkdownView, Plugin, TFile, TFolder, debounce, loadMathJax } from 'obsidian';
 import { StateField, Extension, RangeSet } from '@codemirror/state';
 
-import * as MathLinks from 'obsidian-mathlinks';
-
 import { MathContextSettings, DEFAULT_SETTINGS, ExtraSettings, DEFAULT_EXTRA_SETTINGS, UNION_TYPE_MATH_CONTEXT_SETTING_KEYS, UNION_TYPE_EXTRA_SETTING_KEYS } from 'settings/settings';
 import { completeProfiles } from 'settings/profile';
 import { MathSettingTab } from "settings/tab";
-import { CleverefProvider } from 'cleveref';
+import { MathLinksConnection, createLinkRefresher } from 'mathlinks';
 import { createTheoremCalloutPostProcessor } from 'theorem-callouts/renderer';
 import { createTheoremCalloutNumberingViewPlugin } from 'theorem-callouts/view-plugin';
 import { ContextSettingModal, TheoremCalloutModal } from 'settings/modals';
@@ -14,6 +12,7 @@ import { createEquationNumberProcessor } from 'equations/reading-view';
 import { createEquationNumberPlugin, registerIndexListenerForEditors } from 'equations/live-preview';
 import { getMarkdownPreviewViewEl, getMarkdownSourceViewEl } from 'utils/obsidian';
 import { getProfile, staticifyEqNumber, insertDisplayMath, insertTheoremCallout, insertProof } from 'utils/plugin';
+import { clearRenderedMath } from 'utils/render';
 import { MathIndexManager } from 'index/manager';
 import { MigrationModal } from 'notice';
 import { LinkAutocomplete } from 'search/editor-suggest';
@@ -36,6 +35,8 @@ export default class CrossLinksPlugin extends Plugin {
 	editorExtensions: Extension[] = [];
 	theoremCalloutsField!: StateField<RangeSet<TheoremCalloutInfo>>;
 	lastHoverLinktext: string | null = null;
+	/** Displays the names of theorems and equations in links. */
+	mathLinks = new MathLinksConnection(this);
 	private linkAutocomplete!: LinkAutocomplete;
 	private isUnloaded = false;
 
@@ -75,6 +76,8 @@ export default class CrossLinksPlugin extends Plugin {
 		this.registerEvent(this.app.workspace.on("file-open", updateCssClasses));
 		this.registerEvent(this.app.workspace.on("layout-change", updateCssClasses));
 
+		this.registerEvent(this.app.workspace.on("layout-change", () => this.mathLinks.connect()));
+
 		trackHoveredLink(this);
 
 		this.registerEvent(
@@ -91,7 +94,7 @@ export default class CrossLinksPlugin extends Plugin {
 		this.app.workspace.onLayoutReady(() => {
 			if (this.isUnloaded) return;
 			loadMathJax(); // for showing math in titles and suggestions even if no note with math is open
-			this.addMathLinksProvider();
+			this.mathLinks.connect();
 			patchLinkCompletion(this);
 			this.indexManager.initialize();
 			updateCssClasses();
@@ -102,16 +105,7 @@ export default class CrossLinksPlugin extends Plugin {
 	onunload() {
 		this.isUnloaded = true;
 		this.requestSaveSettings.run();
-	}
-
-	/** Let the MathLinks plugin display the names of theorems and equations in links. */
-	private addMathLinksProvider() {
-		if (!this.app.plugins.plugins.mathlinks) return;
-		try {
-			this.addChild(MathLinks.addProvider(this.app, (mathLinks) => new CleverefProvider(mathLinks, this)));
-		} catch (error) {
-			console.warn(`${this.manifest.name}: Failed to connect to MathLinks:`, error);
-		}
+		clearRenderedMath();
 	}
 
 	async loadSettings() {
@@ -238,6 +232,9 @@ export default class CrossLinksPlugin extends Plugin {
 
 		// equation numbers
 		this.editorExtensions.push(createEquationNumberPlugin(this));
+
+		// links
+		this.editorExtensions.push(createLinkRefresher(this.mathLinks));
 
 		// proofs
 		if (this.extraSettings.enableProof) {

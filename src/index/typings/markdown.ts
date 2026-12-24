@@ -296,6 +296,8 @@ export abstract class MathBlock extends MarkdownBlock {
     /** Additional metadata specified via comments */
     $label?: string;
     $display?: string;
+    /** What to search in when looking for this block. */
+    $searchText: string = "";
     // set if this block is auto-numbered. This is the index of this block among all auto-numbered blocks in the file
     $index?: number;
 

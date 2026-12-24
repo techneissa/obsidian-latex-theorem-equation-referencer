@@ -5,11 +5,10 @@ import { MathIndex } from 'index/math-index';
 import { EquationBlock, MarkdownBlock, MarkdownPage, MathBlock, TheoremCalloutBlock } from 'index/typings/markdown';
 import { getFileTitle } from 'index/utils/normalizers';
 import { LEAF_OPTION_TO_ARGS } from 'settings/settings';
-import { formatLabel } from 'utils/format';
 import { generateBlockID, getModifierNameInPlatform, openFileAndSelectPosition } from 'utils/obsidian';
 import { resolveSettings } from 'utils/plugin';
 import { MathSearchModal } from './modal';
-import { renderTextWithMath, tryRenderMath } from 'utils/render';
+import { renderMathInList, renderTextWithMath } from 'utils/render';
 import { NoteText, TextEdit, blockIDEdit } from 'utils/edits';
 import { editInEditor, editNote } from 'file-io';
 
@@ -132,25 +131,8 @@ export abstract class MathSearchCore {
             const block = this.index.load(id);
             if (!MathBlock.isMathBlock(block)) continue;
 
-            let text = `${block.$printName ?? ""} ${block.$file}`;
-
-            if (block.$type === "theorem") {
-                const theorem = block as TheoremCalloutBlock;
-                text += ` ${theorem.$settings.type}`;
-                if (this.plugin.extraSettings.searchLabel) {
-                    const file = this.app.vault.getAbstractFileByPath(block.$file);
-                    if (file instanceof TFile) {
-                        const resolvedSettings = resolveSettings(theorem.$settings, this.plugin, file);
-                        // Pandoc labels live on $label, not in $settings
-                        text += ` ${formatLabel({ ...resolvedSettings, label: theorem.$label }) ?? ""}`
-                    }
-                }
-            } else if (block.$type === "equation") {
-                text += " " + (block as EquationBlock).$mathText;
-            }
-
             // run search
-            const result = callback(text);
+            const result = callback(block.$searchText);
             if (result) {
                 results.push({ match: result, block });
             }
@@ -164,7 +146,7 @@ export abstract class MathSearchCore {
         const baseEl = el.createDiv({ cls: "math-booster-search-item" });
         if (block.$printName) baseEl.createDiv().append(...renderTextWithMath(block.$printName));
         if (EquationBlock.isEquationBlock(block)) {
-            if (this.plugin.extraSettings.renderMathInSuggestion) baseEl.append(tryRenderMath(block.$mathText, true));
+            if (this.plugin.extraSettings.renderMathInSuggestion) renderMathInList(baseEl.createDiv({ cls: "cross-links-suggestion-math" }), block.$mathText);
             else baseEl.createDiv({ text: block.$mathText });
         }
         baseEl.createEl("small", {
