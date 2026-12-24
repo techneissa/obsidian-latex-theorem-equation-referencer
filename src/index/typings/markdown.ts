@@ -1,4 +1,4 @@
-import { Link } from "index/expression/literal";
+import { Link } from "index/expression/link";
 import { getFileTitle } from "index/utils/normalizers";
 import {
     FILE_TYPE,
@@ -296,6 +296,8 @@ export abstract class MathBlock extends MarkdownBlock {
     /** Additional metadata specified via comments */
     $label?: string;
     $display?: string;
+    /** What to search in when looking for this block. */
+    $searchText: string = "";
     // set if this block is auto-numbered. This is the index of this block among all auto-numbered blocks in the file
     $index?: number;
 
@@ -341,8 +343,10 @@ export class TheoremCalloutBlock extends MathBlock implements Linkbearing {
         return this.$theoremSubtitle ? `${this.$theoremMainTitle} (${this.$theoremSubtitle})` : this.$theoremMainTitle;
     }
 
-    /** Additional metadata specified via comments */
+    /** True if this is the main theorem of the note, either by a comment or by the "only theorem" setting. */
     $main!: boolean;
+    /** True if the callout has the comment `%% main %%`. */
+    $isMarkedAsMain!: boolean;
 
     static from(
         object: JsonTheoremCalloutBlock,
@@ -366,6 +370,7 @@ export class TheoremCalloutBlock extends MathBlock implements Linkbearing {
             $label: object.$label,
             $display: object.$display,
             $main: object.$main,
+            $isMarkedAsMain: object.$main,
             $v1: object.$v1,
         });
     }
@@ -375,7 +380,7 @@ export class TheoremCalloutBlock extends MathBlock implements Linkbearing {
             $settings: this.$settings,
             $label: this.$label,
             $display: this.$display,
-            $main: this.$main,
+            $main: this.$isMarkedAsMain,
             $v1: this.$v1,
         });
     }

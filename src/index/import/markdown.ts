@@ -7,45 +7,36 @@ import {
     JsonMarkdownSection,
     JsonTheoremCalloutBlock,
     JsonEquationBlock,
+    LineSpan,
 } from "index/typings/json";
-import { MinimalTheoremCalloutSettings } from "settings/settings";
-import { parseMarkdownComment, parseYamlLike, readTheoremCalloutSettings, trimMathText } from "utils/parse";
-import { parseLatexComment } from "utils/parse";
+import { findManualTag, parseLatexComment, parseMarkdownComment, parseYamlLike, readTheoremCalloutSettings, trimMathText } from "utils/parse";
 
-/**
- * Helper function to find the next higher key in a sorted Map
- * Replaces BTree's getPairOrNextHigher functionality
- */
-function findNextHigherEntry<V>(
-    map: Map<number, V>,
-    key: number
-): [number, V] | undefined {
-    const sortedKeys = Array.from(map.keys()).sort((a, b) => a - b);
-    for (const k of sortedKeys) {
-        if (k >= key) {
-            return [k, map.get(k)!];
-        }
+
+/** Find the last item that starts at or before the given line. `items` must be sorted by their start line. */
+export function findAtOrBefore<T extends { $position: LineSpan }>(items: T[], line: number): T | undefined {
+    let low = 0;
+    let high = items.length;
+    while (low < high) {
+        const mid = (low + high) >> 1;
+        if (items[mid]!.$position.start <= line) low = mid + 1;
+        else high = mid;
     }
-    return undefined;
+    return items[low - 1];
 }
 
-/**
- * Helper function to find the next lower or equal key in a sorted Map
- * Replaces BTree's getPairOrNextLower functionality
- */
-function findNextLowerEntry<V>(
-    map: Map<number, V>,
-    key: number
-): [number, V] | undefined {
-    const sortedKeys = Array.from(map.keys()).sort((a, b) => b - a); // descending order
-    for (const k of sortedKeys) {
-        if (k <= key) {
-            return [k, map.get(k)!];
-        }
-    }
-    return undefined;
-}
+/** A list of links without duplicates. */
+class LinkSet {
+    private seen = new Set<string>();
 
+    constructor(private target: Link[]) { }
+
+    add(link: Link) {
+        const key = link.obsidianLink();
+        if (this.seen.has(key)) return;
+        this.seen.add(key);
+        this.target.push(link);
+    }
+}
 
 /**
  * Given the raw source and Obsidian metadata for a given markdown file,
@@ -57,209 +48,134 @@ export function markdownImport(
     metadata: CachedMetadata,
     excludeExample: boolean
 ): JsonMarkdownPage {
-    // Total length of the file.
     const lines = markdown.split("\n");
-    const empty = !lines.some((line) => line.trim() !== "");
 
-    //////////////
-    // Sections //
-    //////////////
+    const sections = importSections(path, lines, metadata);
 
-    const metaheadings = metadata.headings ?? [];
-    metaheadings.sort((a, b) => a.position.start.line - b.position.start.line);
-
-    const sections = new Map<number, JsonMarkdownSection>();
-    for (let index = 0; index < metaheadings.length; index++) {
-        const section = metaheadings[index];
-        if (!section) continue;
-        const start = section.position.start.line;
-        const nextSection = metaheadings[index + 1];
-        const end =
-            index == metaheadings.length - 1 ? lines.length - 1 : (nextSection?.position.start.line ?? lines.length) - 1;
-
-        sections.set(start, {
-            $ordinal: index + 1,
-            $title: section.heading ?? '',
-            $level: section.level ?? 1,
-            $position: { start, end },
-            $blocks: [],
-            $links: [],
-        });
+    // `metadata.sections` lists the top-level blocks in the order they appear
+    const blocks: JsonMarkdownBlock[] = [];
+    for (const block of metadata.sections ?? []) {
+        if (block.type === "heading") continue; // they are handled as sections
+        const imported = importBlock(markdown, lines, block, blocks.length + 1, excludeExample);
+        blocks.push(imported);
+        findAtOrBefore(sections, imported.$position.start)?.$blocks.push(imported);
     }
-
-    // Add an implicit section for the "heading" section of the page if there is not an immediate header but there is
-    // some content in the file. If there are other sections, then go up to that, otherwise, go for the entire file.
-    const firstSection: [number, JsonMarkdownSection] | undefined = findNextHigherEntry(sections, 0);
-    if ((!firstSection && !empty) || (firstSection && !emptylines(lines, 0, firstSection[1].$position.start))) {
-        const end = firstSection ? firstSection[1].$position.start - 1 : lines.length;
-        sections.set(0, {
-            $ordinal: 0,
-            $title: getFileTitle(path),
-            $level: 1,
-            $position: { start: 0, end },
-            $blocks: [],
-            $links: [],
-        });
-    }
-
-    ////////////
-    // Blocks //
-    ////////////
-
-    // All blocks; we will assign tags and other metadata to blocks as we encounter them. At the end, only blocks that
-    // have actual metadata will be stored to save on memory pressure.
-    const blocks = new Map<number, JsonMarkdownBlock>();
-    let blockOrdinal = 1;
-    for (const block of metadata.sections || []) {
-        // Skip headings blocks, we handle them specially as sections.
-        if (block.type === "heading") continue;
-
-        const start = block.position.start.line;
-        const end = block.position.end.line;
-
-        let theoremCalloutSettings: MinimalTheoremCalloutSettings | null = null;
-        let v1 = false;
-        if (block.type === "callout") {
-            const line = lines[start];
-            if (line) {
-                const settings = readTheoremCalloutSettings(line, excludeExample);
-                theoremCalloutSettings = settings ?? null;
-                v1 = !!(settings?.legacy);
-            }
-        }
-
-        if (block.type === "math") {
-            // Read the LaTeX source
-            const mathText = trimMathText(getBlockText(markdown, block));
-
-            // If manually tagged (`\tag{...}`), extract the tag
-            const tagMatch = mathText.match(/\\tag\{(.*)\}/);
-
-            // Parse additional metadata from LaTeX comments
-            const metadata: Record<string, string | undefined> = {};
-            for (const line of mathText.split('\n')) {
-                const { comment } = parseLatexComment(line);
-                if (!comment) continue;
-                Object.assign(metadata, parseYamlLike(comment));
-            }
-
-            blocks.set(start, {
-                $ordinal: blockOrdinal++,
-                $position: { start, end },
-                $pos: block.position,
-                $links: [],
-                $blockId: block.id,
-                $manualTag: tagMatch?.[1] ?? null,
-                $mathText: mathText,
-                $type: "equation",
-                $label: metadata.label,
-                $display: metadata.display,
-            } as JsonEquationBlock);
-        } else if (theoremCalloutSettings) {
-
-            // Parse additional metadata from Markdown comments
-            const contentText = lines.slice(start + 1, end + 1).join('\n');
-            const commentLines = parseMarkdownComment(contentText);
-            const metadata: Record<string, string | undefined> = {};
-            for (let line of commentLines) {
-                if (line.startsWith('>')) line = line.slice(1).trim();
-                if (!line) continue;
-                if (line === 'main') metadata.main = 'true'; // %% main %% is the same as %% main: true %%
-                else Object.assign(metadata, parseYamlLike(line));
-            }
-
-            blocks.set(start, {
-                $ordinal: blockOrdinal++,
-                $position: { start, end },
-                $pos: block.position,
-                $links: [],
-                $blockId: block.id,
-                $settings: theoremCalloutSettings,
-                $type: "theorem",
-                $label: metadata.label,
-                $display: metadata.display,
-                $main: metadata.main === 'true',
-                $v1: v1,
-            } as JsonTheoremCalloutBlock);
-        } else {
-            blocks.set(start, {
-                $ordinal: blockOrdinal++,
-                $position: { start, end },
-                $pos: block.position,
-                $links: [],
-                $blockId: block.id,
-                $type: block.type,
-            });
-        }
-    }
-
-    // Add blocks to sections.
-    for (const block of blocks.values() as Iterable<JsonMarkdownBlock>) {
-        const section = findNextLowerEntry(sections, block.$position.start);
-
-        if (section && section[1].$position.end >= block.$position.end) {
-            section[1].$blocks.push(block);
-        }
-    }
-
-    ///////////
-    // Links //
-    ///////////
 
     const links: Link[] = [];
-    for (let linkdef of metadata.links ?? []) {
-        const link = Link.infer(linkdef.link);
+    const pageLinks = new LinkSet(links);
+    for (const linkdef of metadata.links ?? []) {
+        const link = importLink(linkdef.link, path);
+        pageLinks.add(link);
+
         const line = linkdef.position.start.line;
-        addLink(links, link);
-
-        const section = findNextLowerEntry(sections, line);
-        if (section && section[1].$position.end >= line) addLink(section[1].$links, link);
-
-        const block = findNextLowerEntry(blocks, line);
-        if (block && block[1].$position.end >= line) addLink(block[1].$links, link);
-
-        const listItem = findNextHigherEntry(blocks, line);
-        if (listItem && listItem[1].$position.end >= line) addLink(listItem[1].$links, link);
+        findAtOrBefore(sections, line)?.$links.push(link);
+        const block = findAtOrBefore(blocks, line);
+        if (block && line <= block.$position.end) block.$links.push(link);
     }
-
-    ///////////////////////
-    // Frontmatter Links //
-    ///////////////////////
 
     // Frontmatter links are only assigned to the page.
     for (const linkdef of metadata.frontmatterLinks ?? []) {
-        const link = Link.infer(linkdef.link, false, linkdef.displayText);
-        addLink(links, link);
+        pageLinks.add(importLink(linkdef.link, path, linkdef.displayText));
     }
 
     return {
         $path: path,
         $links: links,
-        $sections: Array.from(sections.values()),
+        $sections: sections,
         $extension: "md",
         $position: { start: 0, end: lines.length },
     };
 }
 
-/** Check if the given line range is all empty. Start is inclusive, end exclusive. */
-function emptylines(lines: string[], start: number, end: number): boolean {
-    for (let index = start; index < end; index++) {
-        if (lines[index]?.trim() !== "") return false;
+/** Same-note links are stored as "#^id" / "#Heading" with an empty path; give them the path of the note. */
+function importLink(linktext: string, path: string, display?: string): Link {
+    const link = Link.infer(linktext, false, display);
+    return link.path ? link : link.withPath(path);
+}
+
+function importSections(path: string, lines: string[], metadata: CachedMetadata): JsonMarkdownSection[] {
+    const headings = [...(metadata.headings ?? [])].sort((a, b) => a.position.start.line - b.position.start.line);
+
+    const sections = headings.map((heading, index): JsonMarkdownSection => ({
+        $ordinal: index + 1,
+        $title: heading.heading,
+        $level: heading.level,
+        $position: {
+            start: heading.position.start.line,
+            end: (headings[index + 1]?.position.start.line ?? lines.length) - 1,
+        },
+        $blocks: [],
+        $links: [],
+    }));
+
+    // Add an implicit section for the content before the first heading
+    const firstHeadingLine = sections[0]?.$position.start ?? lines.length;
+    if (lines.slice(0, firstHeadingLine).some((line) => line.trim())) {
+        sections.unshift({
+            $ordinal: 0,
+            $title: getFileTitle(path),
+            $level: 1,
+            $position: { start: 0, end: firstHeadingLine - 1 },
+            $blocks: [],
+            $links: [],
+        });
     }
 
-    return true;
+    return sections;
 }
 
-/**
- * Mutably add the given link to the list only if it is not already present.
- * This is O(n) but should be fine for most files; we could eliminate the O(n) by instead
- * using intermediate sets but not worth the complexity.
- */
-function addLink(target: Link[], incoming: Link) {
-    if (target.find((v) => v.equals(incoming))) return;
-    target.push(incoming);
-}
+function importBlock(markdown: string, lines: string[], block: SectionCache, ordinal: number, excludeExample: boolean): JsonMarkdownBlock {
+    const start = block.position.start.line;
+    const end = block.position.end.line;
 
-function getBlockText(data: string, block: SectionCache) {
-    return data.slice(block.position.start.offset, block.position.end.offset);
+    const base = {
+        $ordinal: ordinal,
+        $position: { start, end },
+        $pos: block.position,
+        $links: [],
+        $blockId: block.id,
+    };
+
+    if (block.type === "math") {
+        const mathText = trimMathText(markdown.slice(block.position.start.offset, block.position.end.offset));
+
+        // Parse additional metadata from LaTeX comments
+        const metadata: Record<string, string | undefined> = {};
+        for (const line of mathText.split('\n')) {
+            const { comment } = parseLatexComment(line);
+            if (comment) Object.assign(metadata, parseYamlLike(comment));
+        }
+
+        return {
+            ...base,
+            $manualTag: findManualTag(mathText),
+            $mathText: mathText,
+            $type: "equation",
+            $label: metadata.label,
+            $display: metadata.display,
+        } as JsonEquationBlock;
+    }
+
+    const settings = block.type === "callout" ? readTheoremCalloutSettings(lines[start] ?? '', excludeExample) : undefined;
+    if (settings) {
+        // Parse additional metadata from Markdown comments
+        const metadata: Record<string, string | undefined> = {};
+        for (let line of parseMarkdownComment(lines.slice(start + 1, end + 1).join('\n'))) {
+            line = line.replace(/^>\s*/, '');
+            if (line === 'main') metadata.main = 'true'; // %% main %% is the same as %% main: true %%
+            else if (line) Object.assign(metadata, parseYamlLike(line));
+        }
+
+        return {
+            ...base,
+            $settings: settings,
+            $type: "theorem",
+            $label: metadata.label,
+            $display: metadata.display,
+            $main: metadata.main === 'true',
+            $v1: settings.legacy,
+        } as JsonTheoremCalloutBlock;
+    }
+
+    return { ...base, $type: block.type };
 }

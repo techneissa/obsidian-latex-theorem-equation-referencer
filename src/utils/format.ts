@@ -4,6 +4,7 @@ import CrossLinksPlugin from "main";
 import { getPropertyOrLinkTextInProperty } from "utils/obsidian";
 import { DEFAULT_SETTINGS, MathContextSettings, NumberStyle, ResolvedMathSettings } from "settings/settings";
 import { THEOREM_LIKE_ENVs, TheoremLikeEnvID } from "env";
+import { capitalize } from "utils/general";
 
 
 const ROMAN = ["", "C", "CC", "CCC", "CD", "D", "DC", "DCC", "DCCC", "CM",
@@ -11,6 +12,7 @@ const ROMAN = ["", "C", "CC", "CCC", "CD", "D", "DC", "DCC", "DCCC", "CM",
     "", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX"];
 
 export function toRomanUpper(num: number): string {
+    if (!Number.isInteger(num) || num < 1) return String(num); // there is no Roman numeral for it
     // https://stackoverflow.com/a/9083076/13613783
     const digits = String(num).split("");
     let roman = "";
@@ -28,8 +30,17 @@ export function toRomanLower(num: number): string {
 
 export const ALPH = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
+/** Bijective base-26 (Excel-style): 1→A … 26→Z, 27→AA (not BA). */
 export function toAlphUpper(num: number): string {
-    return (num - 1).toString(26).split("").map(str => ALPH[parseInt(str, 26)]).join("");
+    if (!Number.isInteger(num) || num < 1) return String(num); // there is no letter for it
+    let n = num;
+    let result = "";
+    while (n > 0) {
+        n--;
+        result = ALPH[n % 26] + result;
+        n = Math.floor(n / 26);
+    }
+    return result;
 }
 
 export function toAlphLower(num: number): string {
@@ -46,8 +57,7 @@ export const CONVERTER = {
 
 export function formatTheoremCalloutType(plugin: CrossLinksPlugin, settings: { type: string, profile: string }): string {
     const profile = plugin.extraSettings.profiles[settings.profile];
-    if (!profile) return settings.type;
-    return profile.body.theorem[settings.type as TheoremLikeEnvID];
+    return profile?.body.theorem[settings.type as TheoremLikeEnvID] || capitalize(settings.type);
 }
 
 export function formatTitleWithoutSubtitle(plugin: CrossLinksPlugin, file: TFile, settings: ResolvedMathSettings): string {
@@ -56,8 +66,7 @@ export function formatTitleWithoutSubtitle(plugin: CrossLinksPlugin, file: TFile
     if (settings.number) {
         if (settings.number == 'auto') {
             if (settings._index !== undefined) {
-                settings.numberInit = settings.numberInit ?? 1;
-                const num = +settings._index + +settings.numberInit;
+                const num = +settings._index + (Number(settings.numberInit) || 0);
                 const style = settings.numberStyle ?? DEFAULT_SETTINGS.numberStyle as NumberStyle;
                 title += ` ${getNumberPrefix(plugin.app, file, settings)}${CONVERTER[style](num)}${settings.numberSuffix}`;
             }
@@ -68,12 +77,12 @@ export function formatTitleWithoutSubtitle(plugin: CrossLinksPlugin, file: TFile
     return title;
 }
 
-export function formatTitle(plugin: CrossLinksPlugin, file: TFile, settings: ResolvedMathSettings, noTitleSuffix: boolean = false): string {
-    let title = formatTitleWithoutSubtitle(plugin, file, settings);
+export function formatTitle(plugin: CrossLinksPlugin, file: TFile, settings: ResolvedMathSettings, noTitleSuffix = false): string {
+    const title = formatTitleWithoutSubtitle(plugin, file, settings);
     return addSubTitle(title, settings, noTitleSuffix);
 }
 
-export function addSubTitle(mainTitle: string, settings: ResolvedMathSettings, noTitleSuffix: boolean = false) {
+export function addSubTitle(mainTitle: string, settings: ResolvedMathSettings, noTitleSuffix = false) {
     let title = mainTitle;
     if (settings.title) {
         title += ` (${settings.title})`;
@@ -84,45 +93,21 @@ export function addSubTitle(mainTitle: string, settings: ResolvedMathSettings, n
     return title;
 }
 
-export function inferNumberPrefix(source: string, regExp: string): string | undefined {
-    const pattern = new RegExp(regExp);
-    const match = source.match(pattern);
+/** @param source The note title, or the value of a property, which is not always a string (e.g. `chapter: 1.2`) */
+export function inferNumberPrefix(source: unknown, regExp: string): string | undefined {
+    let pattern: RegExp;
+    try {
+        pattern = new RegExp(regExp);
+    } catch {
+        return undefined; // the setting is not a valid regular expression
+    }
+    const match = String(source).match(pattern);
     if (match && match[0]) {
         let prefix = match[0].trim();
         if (!prefix.endsWith('.')) prefix += '.';
         return prefix;
     }
 }
-
-// /**
-//  * "A note about calculus" => The "A" at the head shouldn't be used as a prefix (indefinite article)
-//  * "A. note about calculus" => The "A" at the head IS a prefix
-//  */
-// export function areValidLabels(labels: string[]): boolean {
-//     function isValidLabel(label: string): boolean { // true if every label is an arabic or roman numeral
-//         if (label.match(/^[0-9]+$/)) {
-//             // Arabic numerals
-//             return true;
-//         }
-//         if (label.match(/^M{0,4}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$/i)) {
-//             // Roman numerals
-//             // Reference: https://stackoverflow.com/a/267405/13613783
-//             return true;
-//         }
-//         if (label.match(/^[a-z]$/i)) {
-//             return true;
-//         }
-//         return false;
-//     }
-//     const blankRemoved = labels.filter((label) => label);
-//     if (blankRemoved.length >= 2) {
-//         return blankRemoved.every((label) => isValidLabel(label));
-//     }
-//     if (blankRemoved.length == 1) {
-//         return labels.length == 2 && (isValidLabel(labels[0]));
-//     }
-//     return false;
-// }
 
 /**
  * Get an appropriate prefix for theorem callout numbering.
@@ -166,7 +151,8 @@ export function getEqNumberPrefix(app: App, file: TFile, settings: Required<Math
 }
 
 export function formatLabel(settings: ResolvedMathSettings): string | undefined {
-    if (settings.label) {
-        return settings.labelPrefix + THEOREM_LIKE_ENVs[settings.type as TheoremLikeEnvID].prefix + ":" + settings.label;
+    const env = THEOREM_LIKE_ENVs[settings.type as TheoremLikeEnvID];
+    if (settings.label && env) {
+        return env.prefix + ":" + settings.labelPrefix + settings.label;
     }
 }

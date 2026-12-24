@@ -2,171 +2,100 @@
  * Display equation numbers in reading view, embeds, hover page preview, and PDF export.
  */
 
-import { App, MarkdownRenderChild, finishRenderMath, MarkdownPostProcessorContext, TFile, Notice } from "obsidian";
+import { MarkdownRenderChild, MarkdownPostProcessorContext, TFile, Notice, loadMathJax } from "obsidian";
 
 import CrossLinksPlugin from 'main';
 import { resolveSettings } from 'utils/plugin';
-import { EquationBlock, MarkdownPage } from "index/typings/markdown";
-import { MathIndex } from "index/math-index";
-import { isPdfExport, resolveLinktext } from "utils/obsidian";
-import { replaceMathTag } from "./common";
+import { EquationBlock } from "index/typings/markdown";
+import { isPdfExport } from "utils/obsidian";
+import { DisplayedPart, findRenderedBlock, getDisplayedPart } from "utils/rendered-block";
+import { DISPLAY_MATH, findEquation, replaceMathTag } from "./common";
 
 
 export const createEquationNumberProcessor = (plugin: CrossLinksPlugin) => async (el: HTMLElement, ctx: MarkdownPostProcessorContext) => {
-    if (isPdfExport(el)) preprocessForPdfExport(plugin, el, ctx);
-
     const sourceFile = plugin.app.vault.getAbstractFileByPath(ctx.sourcePath);
     if (!(sourceFile instanceof TFile)) return;
 
-    const mjxContainerElements = el.querySelectorAll<HTMLElement>('mjx-container.MathJax[display="true"]');
-    for (const mjxContainerEl of mjxContainerElements) {
-        ctx.addChild(
-            new EquationNumberRenderer(mjxContainerEl, plugin, sourceFile, ctx)
-        );
-    }
-    finishRenderMath();
+    // These elements are here from the beginning, but Obsidian renders the math in them later
+    const mathEls = el.querySelectorAll<HTMLElement>('.math.math-block');
+    if (!mathEls.length) return;
+
+    const ids = isPdfExport(el) ? getEquationIDsForPdfExport(plugin, el, ctx) : null;
+    const renderers = Array.from(mathEls).map((mathEl) => {
+        const renderer = new EquationNumberRenderer(mathEl, plugin, sourceFile, ctx, ids?.get(mathEl));
+        ctx.addChild(renderer);
+        return renderer;
+    });
+
+    // PDF export waits for this promise. Obsidian has started to wait for MathJax before we do, so its math is ready when we continue.
+    await loadMathJax();
+    renderers.forEach((renderer) => renderer.update());
 }
 
 
-/** 
- * As a preprocessing for displaying equation numbers in the exported PDF, 
- * add an attribute representing a block ID to each numbered equation element
- * so that EquationNumberRenderer can find the corresponding block from the index
- * without relying on the line number.
+/**
+ * The elements in a PDF don't have line numbers, so find the equations by counting them.
  */
-function preprocessForPdfExport(plugin: CrossLinksPlugin, el: HTMLElement, ctx: MarkdownPostProcessorContext) {
+function getEquationIDsForPdfExport(plugin: CrossLinksPlugin, el: HTMLElement, ctx: MarkdownPostProcessorContext): Map<HTMLElement, string> {
+    const page = plugin.indexManager.index.getMarkdownPage(ctx.sourcePath);
+    const equations = page?.$sections.flatMap((section) => section.$blocks).filter(EquationBlock.isEquationBlock);
+    const mathEls = el.querySelectorAll<HTMLElement>(':scope > div.math.math-block');
 
-    try {
-        const topLevelMathDivs = el.querySelectorAll<HTMLElement>(':scope > div.math.math-block > mjx-container.MathJax[display="true"]');
-
-        const page = plugin.indexManager.index.getMarkdownPage(ctx.sourcePath);
-        if (!page) {
-            new Notice(`${plugin.manifest.name}: Failed to fetch the metadata for PDF export; equation numbers will not be displayed in the exported PDF.`);
-            return;
-        }
-
-        let equationIndex = 0;
-        for (const section of page.$sections) {
-            for (const block of section.$blocks) {
-                if (!EquationBlock.isEquationBlock(block)) continue;
-
-                const div = topLevelMathDivs[equationIndex++];
-                if (block.$printName && block.$id && div) div.setAttribute('data-equation-id', block.$id);
-            }
-        }
-
-        if (topLevelMathDivs.length != equationIndex) {
-            new Notice(`${plugin.manifest.name}: Something unexpected occured while preprocessing for PDF export. Equation numbers might not be displayed properly in the exported PDF.`);
-        }
-    } catch (err) {
-        new Notice(`${plugin.manifest.name}: Something unexpected occured while preprocessing for PDF export. See the developer console for the details. Equation numbers might not be displayed properly in the exported PDF.`);
-        console.error(err);
+    if (equations?.length !== mathEls.length) {
+        new Notice(`${plugin.manifest.name}: This note has not been fully indexed yet, so the PDF will not have equation numbers. Export it again in a moment.`);
+        return new Map();
     }
+    return new Map(Array.from(mathEls).map((mathEl, i) => [mathEl, equations[i]!.$id]));
 }
 
 
 export class EquationNumberRenderer extends MarkdownRenderChild {
-    app: App
-    index: MathIndex;
-    private updateTimers: number[] = [];
+    private part: DisplayedPart | null = null;
+    private timer: number | null = null;
 
-    constructor(containerEl: HTMLElement, public plugin: CrossLinksPlugin, public file: TFile, public context: MarkdownPostProcessorContext) {
-        // containerEl, currentEL are mjx-container.MathJax elements
+    constructor(containerEl: HTMLElement, public plugin: CrossLinksPlugin, public file: TFile, public context: MarkdownPostProcessorContext, public equationID?: string) {
         super(containerEl);
-        this.app = plugin.app;
-        this.index = this.plugin.indexManager.index;
-
-        this.registerEvent(this.plugin.indexManager.on("index-initialized", () => {
-            const timer = window.setTimeout(() => this.update());
-            this.updateTimers.push(timer);
-        }));
-    
-        this.registerEvent(this.plugin.indexManager.on("index-updated", (file) => {
-            const timer = window.setTimeout(() => {
-                if (file.path === this.file.path) this.update();
-            });
-            this.updateTimers.push(timer);
-        }));
     }
 
-    getEquationCache(lineOffset: number = 0): EquationBlock | null {
-        const info = this.context.getSectionInfo(this.containerEl);
-        const page = this.index.getMarkdownPage(this.file.path);
-        if (!info || !page) return null;
-
-        // get block ID
-        const block = page.getBlockByLineNumber(info.lineStart + lineOffset) ?? page.getBlockByLineNumber(info.lineEnd + lineOffset);
-        if (EquationBlock.isEquationBlock(block)) return block;
-
-        return null;
-    }
-
-    async onload() {
-        const timer = window.setTimeout(() => this.update());
-        this.updateTimers.push(timer);
+    onload() {
+        const { indexManager } = this.plugin;
+        this.registerEvent(indexManager.on("index-initialized", () => this.scheduleUpdate()));
+        this.registerEvent(indexManager.on("index-updated", (file) => {
+            if (file.path === this.file.path) this.scheduleUpdate();
+        }));
+        // The element is not in an embed or a popover until Obsidian has put it there
+        this.scheduleUpdate();
     }
 
     onunload() {
-        // Clear any pending timers to prevent memory leaks
-        for (const timer of this.updateTimers) {
-            window.clearTimeout(timer);
-        }
-        this.updateTimers = [];
-        
-        // I don't know if this is really necessary, but just in case...
-        finishRenderMath();
+        if (this.timer !== null) window.clearTimeout(this.timer);
+    }
+
+    private scheduleUpdate() {
+        if (this.timer !== null) return;
+        this.timer = window.setTimeout(() => {
+            this.timer = null;
+            this.update();
+        });
     }
 
     update() {
-        // for PDF export
-        const id = this.containerEl.getAttribute('data-equation-id');
-
-        const equation = id ? this.index.getEquationBlock(id) : this.getEquationCacheCaringHoverAndEmbed();
-        if (!equation) return;
-        const settings = resolveSettings(undefined, this.plugin, this.file);
-        replaceMathTag(this.containerEl, equation, settings);
+        const mathEl = this.containerEl.querySelector<HTMLElement>(`:scope > ${DISPLAY_MATH}`);
+        if (!mathEl) return;
+        const equation = this.findEquation();
+        if (equation) replaceMathTag(mathEl, equation, resolveSettings(undefined, this.plugin, this.file));
     }
 
-    getEquationCacheCaringHoverAndEmbed(): EquationBlock | null {
-        /**
-         * https://github.com/RyotaUshio/obsidian-latex-theorem-equation-referencer/issues/179
-         * 
-         * In the case of embeds or hover popovers, the line numbers contained 
-         * in the result of MarkdownPostProcessorContext.getSectionInfo() is 
-         * relative to the content included in the embed.
-         * In other words, they does not always represent the offset from the beginning of the file.
-         * So they require special handling.
-         */
+    private findEquation(): EquationBlock | null {
+        const { index } = this.plugin.indexManager;
+        if (this.equationID) return index.getEquationBlock(this.equationID);
 
-        const equation = this.getEquationCache();
-
-        let linktext = this.containerEl.closest('[src]')?.getAttribute('src'); // in the case of embeds
-
-        if (!linktext) {
-            const hoverEl = this.containerEl.closest<HTMLElement>('.hover-popover:not(.hover-editor)');
-            if (hoverEl) {
-                // The current context is hover page preview; read the linktext saved in the plugin instance.
-                linktext = this.plugin.lastHoverLinktext;
-            }
-        }
-
-        if (linktext) { // linktext was found
-            const { file, subpathResult } = resolveLinktext(this.app, linktext, this.context.sourcePath) ?? {};
-
-            if (!file || !subpathResult) return null;
-
-            const page = this.index.load(file.path);
-            if (!MarkdownPage.isMarkdownPage(page)) return null;
-
-            if (subpathResult.type === "block") {
-                const block = page.$blocks.get(subpathResult.block.id);
-                if (!EquationBlock.isEquationBlock(block)) return null;
-                return block;
-            } else {
-                return this.getEquationCache(subpathResult.start.line);
-            }
-        }
-
-        return equation;
+        if (!this.containerEl.isConnected) return null;
+        this.part ??= getDisplayedPart(this.plugin, this.containerEl, this.file.path);
+        const block = findRenderedBlock(index.getMarkdownPage(this.file.path), this.part, this.context, this.containerEl, ({ page, line, text }) => {
+            const lines = text.split('\n');
+            return findEquation(page, line, (start, end) => lines.slice(start - line, end - line + 1).join('\n'));
+        });
+        return EquationBlock.isEquationBlock(block ?? undefined) ? block as EquationBlock : null;
     }
 }

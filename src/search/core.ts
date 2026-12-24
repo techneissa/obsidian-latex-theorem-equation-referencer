@@ -1,15 +1,16 @@
-import { App, EditorSuggestContext, Instruction, Notice, Scope, SearchResult, TFile, finishRenderMath, prepareFuzzySearch, prepareSimpleSearch, renderMath, sortSearchResults } from 'obsidian';
+import { App, EditorSuggestContext, Instruction, KeymapEventHandler, Notice, Scope, SearchResult, TFile, prepareFuzzySearch, prepareSimpleSearch, sortSearchResults } from 'obsidian';
 
 import CrossLinksPlugin from 'main';
 import { MathIndex } from 'index/math-index';
 import { EquationBlock, MarkdownBlock, MarkdownPage, MathBlock, TheoremCalloutBlock } from 'index/typings/markdown';
 import { getFileTitle } from 'index/utils/normalizers';
 import { LEAF_OPTION_TO_ARGS } from 'settings/settings';
-import { formatLabel } from 'utils/format';
-import { getModifierNameInPlatform, openFileAndSelectPosition } from 'utils/obsidian';
-import { insertBlockIdIfNotExist, resolveSettings } from 'utils/plugin';
+import { generateBlockID, getModifierNameInPlatform, openFileAndSelectPosition } from 'utils/obsidian';
+import { resolveSettings } from 'utils/plugin';
 import { MathSearchModal } from './modal';
-import { renderTextWithMath } from 'utils/render';
+import { renderMathInList, renderTextWithMath } from 'utils/render';
+import { NoteText, TextEdit, blockIDEdit } from 'utils/edits';
+import { editInEditor, editNote } from 'file-io';
 
 
 export type ScoredMathBlock = { match: SearchResult, block: MathBlock };
@@ -28,7 +29,7 @@ export interface SuggestParent {
     dvQuery: string;
     getContext(): Omit<EditorSuggestContext, 'query'> | null;
     setInstructions(instructions: Instruction[]): void;
-    getSelectedItem(): MathBlock;
+    getSelectedItem(): MathBlock | null;
 }
 
 export abstract class MathSearchCore {
@@ -62,38 +63,52 @@ export abstract class MathSearchCore {
         return null;
     }
 
-    setScope() {
-        // Mod (by default) + Enter to jump to the selected item
-        this.scope.register([this.plugin.extraSettings.modifierToJump], "Enter", () => {
-            const context = this.parent.getContext();
-            if (context) {
-                const { editor, start, end } = context;
-                editor.replaceRange("", start, end);
-            }
-            const item = this.parent.getSelectedItem();
-            const file = this.app.vault.getAbstractFileByPath(item.$file); // the file containing the selected item
-            if (!(file instanceof TFile)) return;
-            openFileAndSelectPosition(this.app, file, item.$pos, ...LEAF_OPTION_TO_ARGS[this.plugin.extraSettings.suggestLeafOption]);
-            if (this.parent instanceof MathSearchModal) this.parent.close();
-            return false;
-        });
+    /**
+     * Set up the hotkeys and the instructions on how to use them.
+     * @returns the handlers, for removing them from the scope
+     */
+    setScope(): KeymapEventHandler[] {
+        const { modifierToJump, modifierToNoteLink, showModifierInstruction } = this.plugin.extraSettings;
 
-        // Shift (by default) + Enter to insert a link to the note containing the selected item
-        this.scope.register([this.plugin.extraSettings.modifierToNoteLink], "Enter", () => {
-            const item = this.parent.getSelectedItem();
-            this.selectSuggestionImpl(item, true);
-            if (this.parent instanceof MathSearchModal) this.parent.close();
-            return false;
-        });
+        const handlers = [
+            // Mod (by default) + Enter to jump to the selected item
+            this.scope.register([modifierToJump], "Enter", () => {
+                const item = this.parent.getSelectedItem();
+                if (!item) return false;
+                if (this.parent instanceof MathSearchModal) {
+                    this.parent.close();
+                } else {
+                    // Remove what has been typed to open the suggestions
+                    const context = this.parent.getContext();
+                    if (context) context.editor.replaceRange("", context.start, context.end);
+                }
+                this.jumpTo(item);
+                return false;
+            }),
+            // Shift (by default) + Enter to insert a link to the note containing the selected item
+            this.scope.register([modifierToNoteLink], "Enter", () => {
+                const item = this.parent.getSelectedItem();
+                if (!item) return false;
+                this.insertLink(item, true);
+                if (this.parent instanceof MathSearchModal) this.parent.close();
+                return false;
+            })
+        ];
 
-        if (this.plugin.extraSettings.showModifierInstruction) {
-            this.parent.setInstructions([
-                { command: "↑↓", purpose: "to navigate" },
-                { command: "↵", purpose: "to insert link" },
-                { command: `${getModifierNameInPlatform(this.plugin.extraSettings.modifierToNoteLink)} + ↵`, purpose: "to insert link to note" },
-                { command: `${getModifierNameInPlatform(this.plugin.extraSettings.modifierToJump)} + ↵`, purpose: "to jump" },
-            ]);
-        }
+        this.parent.setInstructions(showModifierInstruction ? [
+            { command: "↑↓", purpose: "to navigate" },
+            { command: "↵", purpose: "to insert link" },
+            { command: `${getModifierNameInPlatform(modifierToNoteLink)} + ↵`, purpose: "to insert link to note" },
+            { command: `${getModifierNameInPlatform(modifierToJump)} + ↵`, purpose: "to jump" },
+        ] : []);
+
+        return handlers;
+    }
+
+    jumpTo(item: MathBlock) {
+        const file = this.app.vault.getAbstractFileByPath(item.$file);
+        if (!(file instanceof TFile)) return;
+        openFileAndSelectPosition(this.app, file, item.$pos, ...LEAF_OPTION_TO_ARGS[this.plugin.extraSettings.suggestLeafOption]);
     }
 
     async getSuggestions(query: string): Promise<MathBlock[]> {
@@ -113,25 +128,11 @@ export abstract class MathSearchCore {
         const results: ScoredMathBlock[] = [];
 
         for (const id of ids) {
-            const block = this.index.load(id) as MathBlock;
-
-            let text = `${block.$printName} ${block.$file}}`;
-
-            if (block.$type === "theorem") {
-                text += ` ${(block as TheoremCalloutBlock).$settings.type}`;
-                if (this.plugin.extraSettings.searchLabel) {
-                    const file = this.app.vault.getAbstractFileByPath(block.$file);
-                    if (file instanceof TFile) {
-                        const resolvedSettings = resolveSettings((block as TheoremCalloutBlock).$settings, this.plugin, file);
-                        text += ` ${formatLabel(resolvedSettings) ?? ""}`
-                    }
-                }
-            } else if (block.$type === "equation") {
-                text += " " + (block as EquationBlock).$mathText;
-            }
+            const block = this.index.load(id);
+            if (!MathBlock.isMathBlock(block)) continue;
 
             // run search
-            const result = callback(text);
+            const result = callback(block.$searchText);
             if (result) {
                 results.push({ match: result, block });
             }
@@ -141,87 +142,77 @@ export abstract class MathSearchCore {
     }
 
     renderSuggestion(block: MathBlock, el: HTMLElement): void {
+        el.empty();
         const baseEl = el.createDiv({ cls: "math-booster-search-item" });
-        if (block.$printName) {
-            const children = renderTextWithMath(block.$printName);
-            baseEl.createDiv()
-                .replaceChildren(...children);
-
+        if (block.$printName) baseEl.createDiv().append(...renderTextWithMath(block.$printName));
+        if (EquationBlock.isEquationBlock(block)) {
+            if (this.plugin.extraSettings.renderMathInSuggestion) renderMathInList(baseEl.createDiv({ cls: "cross-links-suggestion-math" }), block.$mathText);
+            else baseEl.createDiv({ text: block.$mathText });
         }
-        const smallEl = baseEl.createEl(
-            "small", {
+        baseEl.createEl("small", {
             text: `${getFileTitle(block.$file)}, line ${block.$position.start + 1}`,
             cls: "math-booster-search-item-description"
         });
-        if (block.$type === "equation") {
-            if (this.plugin.extraSettings.renderMathInSuggestion) {
-                const mjxContainerEl = renderMath((block as EquationBlock).$mathText, true);
-                baseEl.insertBefore(mjxContainerEl, smallEl);
-            } else {
-                const mathTextEl = createDiv({ text: (block as EquationBlock).$mathText });
-                baseEl.insertBefore(mathTextEl, smallEl);
-            }
-        }
     }
 
-    selectSuggestion(item: MathBlock, evt: MouseEvent | KeyboardEvent): void {
-        this.selectSuggestionImpl(item, false);
-        // I don't know when to call finishRenderMath...
-        finishRenderMath();
+    selectSuggestion(item: MathBlock): void {
+        // There is nowhere to insert a link in reading view
+        if (this.parent.getContext()) this.insertLink(item, false);
+        else this.jumpTo(item);
     }
 
-    async selectSuggestionImpl(block: MathBlock, insertNoteLink: boolean): Promise<void> {
+    /** Insert a link to the given theorem or equation. If it has no block ID yet, add one. */
+    async insertLink(block: MathBlock, isNoteLink: boolean): Promise<void> {
         const context = this.parent.getContext();
-        if (!context) return;
-        const fileContainingBlock = this.app.vault.getAbstractFileByPath(block.$file);
-        const cache = this.app.metadataCache.getCache(block.$file);
-        if (!(fileContainingBlock instanceof TFile) || !cache) return;
+        const targetFile = this.app.vault.getAbstractFileByPath(block.$file);
+        if (!context || !(targetFile instanceof TFile)) return;
 
         const { editor, start, end, file } = context;
-        const settings = resolveSettings(undefined, this.plugin, file);
-        let success = false;
+        const isSameFile = targetFile === file;
+        const newID = generateBlockID(this.app.metadataCache.getFileCache(targetFile) ?? {});
 
-        const result = await insertBlockIdIfNotExist(this.plugin, fileContainingBlock, cache, block);
-        if (result) {
-            const { id, lineAdded } = result;
-            // We can't use FileManager.generateMarkdownLink here.
-            // This is because, when the user is turning off "Use [[Wikilinks]]", 
-            // FileManager.generateMarkdownLink inserts a markdown link [](), not a wikilink [[]].
-            // Markdown links are hard to deal with for the purpose of this plugin, and also
-            // MathLinks has some issues with markdown links (https://github.com/zhaoshenzhai/obsidian-mathlinks/issues/47).
-            // So we have to explicitly generate a wikilink here.
-            let linktext = "";
-            if (fileContainingBlock != file) {
-                linktext += this.app.metadataCache.fileToLinktext(fileContainingBlock, file.path);
-            }
-            if (!insertNoteLink) {
-                linktext += `#^${id}`;
-            }
-            const link = `[[${linktext}]]`
-            const insertText = link + (settings.insertSpace ? " " : "");
-            if (fileContainingBlock == file) {
-                editor.replaceRange(
-                    insertText,
-                    { line: start.line + lineAdded, ch: start.ch },
-                    { line: end.line + lineAdded, ch: end.ch }
-                );
-            } else {
-                editor.replaceRange(insertText, start, end);
-            }
-            success = true;
+        // We can't use FileManager.generateMarkdownLink here.
+        // This is because, when the user is turning off "Use [[Wikilinks]]", 
+        // FileManager.generateMarkdownLink inserts a markdown link [](), not a wikilink [[]].
+        // Markdown links are hard to deal with for the purpose of this plugin, and also
+        // MathLinks has some issues with markdown links (https://github.com/zhaoshenzhai/obsidian-mathlinks/issues/47).
+        // So we have to explicitly generate a wikilink here.
+        const path = isSameFile && !isNoteLink ? "" : this.app.metadataCache.fileToLinktext(targetFile, file?.path ?? "");
+        const space = resolveSettings(undefined, this.plugin, file ?? targetFile).insertSpace ? " " : "";
+        const from = editor.posToOffset(start), to = editor.posToOffset(end);
+        const insert = (subpath: string, otherEdits: TextEdit[] = []) => {
+            const link = { from, to, insert: `[[${path}${subpath}]]${space}` };
+            const added = otherEdits.filter((edit) => edit.from < from).reduce((sum, edit) => sum + edit.insert.length, 0);
+            editInEditor(editor, [link, ...otherEdits]);
+            editor.setCursor(editor.offsetToPos(from + added + link.insert.length));
+        };
+
+        if (isNoteLink) return insert("");
+
+        if (isSameFile) {
+            // Do both in one step, so that a single undo reverts them
+            const result = blockIDEdit(new NoteText(editor.getValue()), block, newID);
+            if (result) return insert(`#^${result.id}`, result.edit ? [result.edit] : []);
+        } else {
+            let id: string | undefined;
+            await editNote(this.plugin, targetFile, (note) => {
+                const result = blockIDEdit(note, block, newID);
+                id = result?.id;
+                return result && (result.edit ? [result.edit] : []);
+            });
+            if (id) return insert(`#^${id}`);
         }
 
-        if (!success) {
-            new Notice(`${this.plugin.manifest.name}: Failed to read cache. Retry again later.`, 5000);
-        }
+        new Notice(`${this.plugin.manifest.name}: "${getFileTitle(block.$file)}" has just been changed. Try again in a moment.`);
     }
 }
 
 
 abstract class WholeVaultSearchCore extends MathSearchCore {
     postProcessResults(results: ScoredMathBlock[]) {
+        const recentFiles = new Set(this.app.workspace.getLastOpenFiles());
         results.forEach((result) => {
-            if (this.app.workspace.getLastOpenFiles().contains(result.block.$file)) {
+            if (recentFiles.has(result.block.$file)) {
                 result.match.score += this.plugin.extraSettings.upWeightRecent;
             }
         });
@@ -301,11 +292,10 @@ export class DataviewQuerySearchCore extends PartialSearchCore {
     }
 
     async getPaths() {
+        if (!this.dvQuery.trim()) return [];
         const result = await this.dv.query(this.dvQuery);
-        if (result.successful && result.value.type === 'list') {
-            const links = result.value.values as { path: string }[];
-            return links.map((link) => link.path);
-        }
-        return [];
+        if (!result.successful || result.value.type !== 'list') return [];
+        // A list can also have values that are not links
+        return (result.value.values as any[]).map((link) => link?.path).filter((path) => typeof path === 'string');
     }
 }

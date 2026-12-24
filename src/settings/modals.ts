@@ -1,7 +1,7 @@
 import { TAbstractFile, TFile, App, Modal, Setting, FuzzySuggestModal, TFolder, Component } from 'obsidian';
 
 import CrossLinksPlugin from 'main';
-import { MathSettings, MathContextSettings, DEFAULT_SETTINGS, MinimalTheoremCalloutSettings } from 'settings/settings';
+import { MathSettings, MathContextSettings, DEFAULT_SETTINGS, TheoremCalloutSettings } from 'settings/settings';
 import { MathSettingTab } from "settings/tab";
 import { TheoremCalloutSettingsHelper, MathContextSettingsHelper } from "settings/helper";
 import { isEqualToOrChildOf } from 'utils/obsidian';
@@ -10,6 +10,8 @@ import { resolveSettings } from 'utils/plugin';
 
 abstract class MathSettingModal<SettingsType> extends Modal {
     settings!: SettingsType;
+    /** Owns ephemeral DOM listeners so they don't stack on the plugin. */
+    private lifecycle = new Component();
 
     constructor(
         app: App,
@@ -19,7 +21,13 @@ abstract class MathSettingModal<SettingsType> extends Modal {
         super(app);
     }
 
+    onOpen(): void {
+        this.lifecycle.load();
+    }
+
     onClose(): void {
+        this.lifecycle.unload();
+        this.lifecycle = new Component();
         this.contentEl.empty();
     }
 
@@ -47,7 +55,9 @@ abstract class MathSettingModal<SettingsType> extends Modal {
                  * 'keydown' causes a serious inconvenience at least for Japanese users.
                  * See https://qiita.com/ledsun/items/31e43a97413dd3c8e38e
                  */
-                this.plugin.registerDomEvent(textbox, "keypress", (event) => {
+                // Bind to the modal lifecycle, not the plugin, so listeners
+                // don't accumulate across modal opens.
+                this.lifecycle.registerDomEvent(textbox, "keypress", (event: KeyboardEvent) => {
                     if (event.key === "Enter") {
                         (button as HTMLElement).click();
                     }
@@ -68,33 +78,25 @@ export class TheoremCalloutModal extends MathSettingModal<MathSettings> {
         callback: (settings: MathSettings) => void,
         public buttonText: string,
         public headerText: string,
-        public currentCalloutSettings?: MinimalTheoremCalloutSettings,
+        public currentCalloutSettings?: TheoremCalloutSettings,
     ) {
         super(app, plugin, callback);
     }
 
-    resolveDefaultSettings(currentFile: TAbstractFile) {
-        // The if statement is redundant, but probably necessary for the Typescript compiler to work
-        if (this.currentCalloutSettings === undefined) {
-            this.defaultSettings = resolveSettings(this.currentCalloutSettings, this.plugin, currentFile)
-        } else {
-            this.defaultSettings = resolveSettings(this.currentCalloutSettings, this.plugin, currentFile)
-        }
-    }
-
     onOpen(): void {
-        this.settings = this.currentCalloutSettings ?? {} as MathSettings;
+        super.onOpen();
+        // Keep what has been entered when coming back from the local settings
+        this.settings ??= { ...this.currentCalloutSettings } as MathSettings;
         const { contentEl } = this;
         contentEl.empty();
 
-        this.resolveDefaultSettings(this.file);
+        this.defaultSettings = Object.assign(resolveSettings(undefined, this.plugin, this.file), this.settings);
 
         if (this.headerText) {
-            // contentEl.createEl("h4", { text: this.headerText });
             this.titleEl.setText(this.headerText);
         }
 
-        const helper = new TheoremCalloutSettingsHelper(contentEl, this.settings, this.defaultSettings, this.plugin, this.file);
+        const helper = new TheoremCalloutSettingsHelper(contentEl, this.settings, this.defaultSettings, this.plugin);
         helper.makeSettingPane();
 
         new Setting(contentEl)
@@ -133,12 +135,12 @@ export class ContextSettingModal extends MathSettingModal<MathContextSettings> {
     }
 
     onOpen(): void {
+        super.onOpen();
         const { contentEl } = this;
         contentEl.empty();
         this.component.load();
 
-        // contentEl.createEl('h4', { text: 'Local settings for ' + this.file.path });
-        this.titleEl.setText('Local settings for ' + this.file.path);
+        this.titleEl.setText('Local Settings for ' + this.file.path);
 
         contentEl.createDiv({
             text: "If you want the change to apply to the entire vault, go to the plugin settings.",
@@ -146,7 +148,7 @@ export class ContextSettingModal extends MathSettingModal<MathContextSettings> {
         });
 
         if (this.plugin.settings[this.file.path] === undefined) {
-            this.plugin.settings[this.file.path] = {} as MathContextSettings;
+            this.plugin.settings[this.file.path] = {};
         }
 
         const defaultSettings = this.file.parent ? resolveSettings(undefined, this.plugin, this.file.parent) : DEFAULT_SETTINGS;
@@ -154,16 +156,14 @@ export class ContextSettingModal extends MathSettingModal<MathContextSettings> {
         const contextSettingsHelper = new MathContextSettingsHelper(contentEl, this.plugin.settings[this.file.path] ?? {}, defaultSettings, this.plugin, this.file);
         this.component.addChild(contextSettingsHelper);
 
-        // if (!(this.file instanceof TFolder && this.file.isRoot())) {
-        //     new ProjectSettingsHelper(contentEl, this).makeSettingPane();
-        // }
-
         this.addButton('Save');
     }
 
     onClose(): void {
         super.onClose();
 
+        // Don't store anything for a note or a folder without any local setting
+        if (!Object.keys(this.plugin.settings[this.file.path] ?? {}).length) delete this.plugin.settings[this.file.path];
         this.plugin.saveSettings();
         this.plugin.indexManager.trigger('local-settings-updated', this.file);
 
@@ -254,14 +254,14 @@ export class ExcludedFileManageModal extends Modal {
         this.newDisplay();
     }
 
-    async newDisplay() {
-        await this.plugin.saveSettings();
+    newDisplay() {
+        this.plugin.saveSettings();
         const { contentEl } = this;
         contentEl.empty();
-        contentEl.createEl('h3', { text: 'Excluded files/folders' });
+        this.titleEl.setText('Excluded Files');
 
         new Setting(contentEl)
-            .setName('The files/folders in this list and their descendants will be excluded from suggestion for local settings.')
+            .setName('These files and folders are not suggested when you search for local settings.')
             .addButton((btn) => {
                 btn.setIcon("plus")
                     .onClick((event) => {
@@ -274,10 +274,9 @@ export class ExcludedFileManageModal extends Modal {
             for (const path of this.plugin.excludedFiles) {
                 const item = list.createEl('li').createDiv();
                 new Setting(item).setName(path).addExtraButton((btn) => {
-                    btn.setIcon('x').onClick(async () => {
+                    btn.setIcon('x').setTooltip('Remove').onClick(() => {
                         this.plugin.excludedFiles.remove(path);
                         this.newDisplay();
-                        await this.plugin.saveSettings();
                     });
                 });
             }

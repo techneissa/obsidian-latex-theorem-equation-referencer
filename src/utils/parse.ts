@@ -1,4 +1,4 @@
-import { THEOREM_LIKE_ENV_IDs, THEOREM_LIKE_ENV_PREFIXES, THEOREM_LIKE_ENV_PREFIX_ID_MAP, TheoremLikeEnvID, TheoremLikeEnvPrefix } from "env";
+import { THEOREM_LIKE_ENV_IDs, THEOREM_LIKE_ENV_PREFIXES, THEOREM_LIKE_ENV_PREFIX_ID_MAP, TheoremLikeEnvPrefix } from "env";
 import { FoldOption, MinimalTheoremCalloutSettings } from "settings/settings";
 
 export const THEOREM_CALLOUT_PATTERN = new RegExp(
@@ -6,78 +6,60 @@ export const THEOREM_CALLOUT_PATTERN = new RegExp(
     'i'
 );
 
-export function matchTheoremCallout(line: string): RegExpExecArray | null {
-    return THEOREM_CALLOUT_PATTERN.exec(line)
-}
+type ParsedCallout = MinimalTheoremCalloutSettings & { legacy: boolean };
 
-/** > [!type|HERE IS METADATA] 
+/** > [!type|HERE IS METADATA]
  * a.k.a the "data-callout-metadata" attribute
  */
 export function parseTheoremCalloutMetadata(metadata: string) {
-    let number = metadata.trim();
-    if (!number) number = 'auto';
-    else if (number === '*') number = '';
-    return number;
+    const number = metadata.trim();
+    if (!number) return 'auto';
+    return number === '*' ? '' : number;
+}
+
+/** Convert a prefix to an ID (e.g. "thm" -> "theorem"). IDs are returned as they are. */
+export function theoremTypeToID(type: string): string {
+    type = type.trim().toLowerCase();
+    return THEOREM_LIKE_ENV_PREFIX_ID_MAP[type as TheoremLikeEnvPrefix] ?? type;
 }
 
 /**
- * 
- * @param line 
- * @param excludeExample if true, then ""> [!example]" will not be treated as a theorem callout but as the built-in example callout.
- * @returns 
+ * Read the metadata of a version-1 callout: `> [!math|{"type":"theorem", ...}]`.
+ * Returns undefined for anything else, including JSON that is still being typed.
  */
-export function readTheoremCalloutSettings(line: string, excludeExample: boolean = false): MinimalTheoremCalloutSettings & { legacy: boolean } | undefined {
-    const rawSettings = line.match(THEOREM_CALLOUT_PATTERN)?.groups as { type: string, number?: string, title?: string, fold?: string } | undefined;
-    if (!rawSettings) return;
-
-    let type = rawSettings.type.trim().toLowerCase();
-
-    // TODO: rewrite using _readTheoremCalloutSettings
-
-    if (type === 'math' && rawSettings.number) {
-        // legacy format
-        const settings = JSON.parse(rawSettings.number) as MinimalTheoremCalloutSettings & { legacy: boolean };
-        settings.legacy = true;
-        return settings;
+export function parseLegacyMetadata(metadata: string): ParsedCallout | undefined {
+    try {
+        const settings = JSON.parse(metadata);
+        if (!settings || typeof settings !== 'object' || typeof settings.type !== 'string') return undefined;
+        return { ...settings, number: String(settings.number ?? 'auto'), legacy: true };
+    } catch {
+        return undefined;
     }
-
-    // new format
-    if (excludeExample && type === 'example') return undefined;
-
-    if (type.length <= 4) { // use length to avoid iterating over all the prefixes
-        // convert a prefix to an ID (e.g. "thm" -> "theorem")
-        type = THEOREM_LIKE_ENV_PREFIX_ID_MAP[type as TheoremLikeEnvPrefix];
-    }
-    const number = parseTheoremCalloutMetadata(rawSettings.number ?? '');
-
-    let title: string | undefined = rawSettings.title?.trim();
-    if (title === '') title = undefined;
-
-    const fold = (rawSettings.fold?.trim() ?? '') as FoldOption;
-
-    return { type, number, title, fold, legacy: false };
 }
 
-export function _readTheoremCalloutSettings(callout: {type: string, metadata: string}, excludeExample: boolean = false): { type: string, number: string, legacy: boolean } | undefined {
-    let type = callout.type;
+/**
+ * @param excludeExample if true, then "> [!example]" will not be treated as a theorem callout but as the built-in example callout.
+ */
+export function readTheoremCalloutSettings(line: string, excludeExample: boolean = false): ParsedCallout | undefined {
+    const raw = line.match(THEOREM_CALLOUT_PATTERN)?.groups as { type: string, number?: string, title?: string, fold?: string } | undefined;
+    if (!raw) return undefined;
 
-    if (callout.type === 'math' && callout.metadata) {
-        // legacy format
-        const settings = JSON.parse(callout.metadata) as MinimalTheoremCalloutSettings & { legacy: boolean };
-        settings.legacy = true;
-        return settings;
-    }
+    const parsed = readTheoremCalloutType({ type: raw.type, metadata: raw.number ?? '' }, excludeExample);
+    if (!parsed || parsed.legacy) return parsed;
 
-    // new format
-    if (excludeExample && callout.type === 'example') return undefined;
+    return {
+        ...parsed,
+        title: raw.title?.trim() || undefined,
+        fold: (raw.fold ?? '') as FoldOption,
+    };
+}
 
-    if (callout.type.length <= 4) { // use length to avoid iterating over all the prefixes
-        // convert a prefix to an ID (e.g. "thm" -> "theorem")
-        type = THEOREM_LIKE_ENV_PREFIX_ID_MAP[callout.type as TheoremLikeEnvPrefix];
-    }
-    const number = parseTheoremCalloutMetadata(callout.metadata);
-
-    return { type, number, legacy: false };
+/** Same as readTheoremCalloutSettings, for when the type and the metadata are already separated. */
+export function readTheoremCalloutType(callout: { type: string, metadata: string }, excludeExample: boolean = false): ParsedCallout | undefined {
+    const type = callout.type.trim().toLowerCase();
+    if (type === 'math') return parseLegacyMetadata(callout.metadata);
+    if (excludeExample && type === 'example') return undefined;
+    return { type: theoremTypeToID(type), number: parseTheoremCalloutMetadata(callout.metadata), legacy: false };
 }
 
 
@@ -86,24 +68,42 @@ export function trimMathText(text: string) {
 }
 
 export function parseLatexComment(line: string): { nonComment: string, comment: string } {
-    const match = line.match(/(?<!\\)%/);
+    // A "%" is escaped only when it follows an odd number of backslashes: "\%" is a percent sign, "\\%" starts a comment.
+    const match = line.match(/(?<!\\)(?:\\\\)*%/);
     if (match?.index !== undefined) {
-        return { nonComment: line.substring(0, match.index), comment: line.substring(match.index + 1) }
+        const percent = match.index + match[0].length - 1;
+        return { nonComment: line.substring(0, percent), comment: line.substring(percent + 1) };
     }
     return { nonComment: line, comment: '' };
+}
+
+/** Remove all LaTeX comments, keeping the lines. */
+export function stripLatexComments(text: string): string {
+    return text.split('\n').map((line) => parseLatexComment(line).nonComment).join('\n');
+}
+
+/** Return the content of the first `\tag{...}` or `\tag*{...}` that is not commented out, or null. */
+export function findManualTag(mathText: string): string | null {
+    const text = stripLatexComments(mathText);
+    const start = text.match(/\\tag\*?\s*\{/);
+    if (start?.index === undefined) return null;
+
+    const from = start.index + start[0].length;
+    let depth = 1;
+    for (let i = from; i < text.length; i++) {
+        if (text[i] === '\\') i++; // skip escaped braces
+        else if (text[i] === '{') depth++;
+        else if (text[i] === '}' && --depth === 0) return text.slice(from, i);
+    }
+    return null;
 }
 
 /** Parse the given markdown text and returns all comments in it as an array of lines. */
 export function parseMarkdownComment(markdown: string): string[] {
     const comments: string[] = [];
-    const pattern = /%%([\s\S]*?)%%/g;
-    let result;
-    while (result = pattern.exec(markdown)) {
-        if (result[1]) {
-            for (let line of result[1].split('\n')) {
-                line = line.trim();
-                if (line) comments.push(line);
-            }
+    for (const match of markdown.matchAll(/%%([\s\S]*?)%%/g)) {
+        for (const line of (match[1] ?? '').split('\n')) {
+            if (line.trim()) comments.push(line.trim());
         }
     }
     return comments;

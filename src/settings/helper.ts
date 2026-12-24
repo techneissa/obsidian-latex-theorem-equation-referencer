@@ -1,12 +1,18 @@
-import { ButtonComponent, Setting, SliderComponent, TAbstractFile, TFile, TFolder, TextComponent, ToggleComponent, Component } from 'obsidian';
+import { ButtonComponent, Setting, SliderComponent, TAbstractFile, TFolder, TextComponent, ToggleComponent, Component } from 'obsidian';
 
 import CrossLinksPlugin from 'main';
 import { THEOREM_LIKE_ENV_IDs, THEOREM_LIKE_ENVs, TheoremLikeEnvID } from 'env';
-import { DEFAULT_SETTINGS, ExtraSettings, LEAF_OPTIONS, THEOREM_REF_FORMATS, THEOREM_CALLOUT_STYLES, TheoremCalloutSettings, MathContextSettings, NUMBER_STYLES, FoldOption, DEFAULT_EXTRA_SETTINGS } from 'settings/settings';
+import { DEFAULT_SETTINGS, ExtraSettings, LEAF_OPTIONS, THEOREM_REF_FORMATS, THEOREM_CALLOUT_STYLES, TheoremCalloutSettings, MathContextSettings, NUMBER_STYLES, FoldOption, DEFAULT_EXTRA_SETTINGS, SUGGESTION_TRIGGERS } from 'settings/settings';
+import { QueryType, SearchRange } from 'search/core';
 import { formatTheoremCalloutType } from 'utils/format';
 import { NumberKeys, BooleanKeys } from 'utils/general';
 import { DEFAULT_PROFILES, ManageProfileModal } from './profile';
 
+
+/** "Cauchy's theorem" -> "cauchy-theorem" */
+function titleToLabel(title: string): string {
+    return title.replaceAll("'s", '').replaceAll(' ', '-').toLowerCase().replaceAll(/[^a-z0-9\-]/g, '');
+}
 
 export class TheoremCalloutSettingsHelper {
     constructor(
@@ -14,103 +20,82 @@ export class TheoremCalloutSettingsHelper {
         public settings: TheoremCalloutSettings,
         public defaultSettings: Required<MathContextSettings> & Partial<TheoremCalloutSettings>,
         public plugin: CrossLinksPlugin,
-        public file: TFile,
     ) { }
 
     makeSettingPane() {
-        const { contentEl } = this;
+        const { contentEl, settings, defaultSettings, plugin } = this;
+
+        // Set the initial values, because they are used as they are unless the user changes them
+        settings.type ??= THEOREM_LIKE_ENV_IDs[0];
+        settings.number ??= defaultSettings.numberDefault;
+        settings.fold ??= plugin.extraSettings.foldDefault;
+
+        let updateLabelPrefix = () => { };
         new Setting(contentEl)
             .setName("Type")
             .addDropdown((dropdown) => {
                 for (const id of THEOREM_LIKE_ENV_IDs) {
-                    const envName = formatTheoremCalloutType(this.plugin, { type: id, profile: this.defaultSettings.profile })
-                    dropdown.addOption(id, envName);
-                    if (this.defaultSettings.type) {
-                        dropdown.setValue(String(this.defaultSettings.type));
-                    }
+                    dropdown.addOption(id, formatTheoremCalloutType(plugin, { type: id, profile: defaultSettings.profile }));
                 }
-
-                const initType = dropdown.getValue();
-                this.settings.type = initType;
-
-                const numberSetting = new Setting(contentEl).setName("Number");
-                const numberSettingDescList = numberSetting.descEl.createEl("ul");
-                numberSettingDescList.createEl(
-                    "li",
-                    { text: '"auto" - automatically numbered' }
-                );
-                numberSettingDescList.createEl(
-                    "li",
-                    { text: "blank - unnumbered" }
-                );
-                numberSettingDescList.createEl(
-                    "li",
-                    { text: "otherwise - used as is" }
-                );
-
-                numberSetting.addText((text) => {
-                    text.setValue(
-                        this.defaultSettings.number ?? this.defaultSettings.numberDefault
-                    );
-                    this.settings.number = text.getValue();
-                    text.onChange((value) => {
-                        this.settings.number = value;
-                    });
-                })
-
-                const titlePane = new Setting(contentEl)
-                    .setName("Title")
-                    .setDesc("You can include inline math in the title.");
-
-                const labelPane = this.plugin.extraSettings.setLabelInModal ? new Setting(contentEl).setName("Pandoc label") : undefined;
-                const labelPrefixEl = labelPane?.controlEl.createDiv({
-                    text: THEOREM_LIKE_ENVs[this.settings.type as TheoremLikeEnvID].prefix + ":" + (this.defaultSettings.labelPrefix ?? "")
-                });
-
-                titlePane.addText((text) => {
-                    text.inputEl.classList.add("math-booster-title-form");
-                    if (this.defaultSettings.title) {
-                        text.setValue(this.defaultSettings.title);
-                    }
-
-                    let labelTextComp: TextComponent | undefined;
-                    labelPane?.addText((text) => {
-                        labelTextComp = text;
-                        text.inputEl.classList.add("math-booster-label-form");
-                        if (this.defaultSettings.label) {
-                            text.setValue(this.defaultSettings.label);
-                        }
-                        text.onChange((value) => {
-                            this.settings.label = value;
-                        });
-                    });
-
-                    text
-                        .setPlaceholder("Ex) $\\sigma$-algebra")
-                        .onChange((value) => {
-                            this.settings.title = value;
-                            if (this.plugin.extraSettings.setLabelInModal) {
-                                let labelInit = this.settings.title.replaceAll(' ', '-').replaceAll("'s", '').toLowerCase();
-                                labelInit = labelInit.replaceAll(/[^a-z0-1\-]/g, '');
-                                labelTextComp?.setValue(labelInit);
-                                this.settings.label = labelInit;
-                            }
-                        })
-                });
-
-                dropdown.onChange((value) => {
-                    this.settings.type = value;
-                    if (labelPrefixEl) {
-                        labelPrefixEl.textContent = THEOREM_LIKE_ENVs[this.settings.type as TheoremLikeEnvID].prefix + ":";
-                        if (this.defaultSettings.labelPrefix) {
-                            labelPrefixEl.textContent += this.defaultSettings.labelPrefix;
-                        }
-                    }
+                dropdown.setValue(settings.type).onChange((value) => {
+                    settings.type = value;
+                    updateLabelPrefix();
                 });
             });
 
-        addFoldOptionSetting(contentEl, 'Collapse', (fold) => { this.settings.fold = fold }, this.defaultSettings.fold ?? this.plugin.extraSettings.foldDefault);
+        const numberSetting = new Setting(contentEl).setName("Number")
+            .addText((text) => text.setValue(settings.number).onChange((value) => { settings.number = value.trim(); }));
+        const list = numberSetting.descEl.createEl("ul");
+        list.createEl("li", { text: '"auto" - automatically numbered' });
+        list.createEl("li", { text: "blank - unnumbered" });
+        list.createEl("li", { text: "otherwise - used as is" });
+
+        let labelInput: TextComponent | undefined;
+        new Setting(contentEl)
+            .setName("Title")
+            .setDesc("You can include inline math in the title.")
+            .addText((text) => {
+                text.inputEl.classList.add("math-booster-title-form");
+                text.setValue(settings.title ?? "")
+                    .setPlaceholder("Ex) $\\sigma$-algebra")
+                    .onChange((value) => {
+                        // Follow the title unless the user has entered a label
+                        if (labelInput && (settings.label ?? "") === titleToLabel(settings.title ?? "")) {
+                            settings.label = titleToLabel(value);
+                            labelInput.setValue(settings.label);
+                        }
+                        settings.title = value;
+                    });
+            });
+
+        if (plugin.extraSettings.setLabelInModal) {
+            const labelSetting = new Setting(contentEl).setName("Pandoc label");
+            const prefixEl = labelSetting.controlEl.createDiv();
+            updateLabelPrefix = () => prefixEl.setText(`${THEOREM_LIKE_ENVs[settings.type as TheoremLikeEnvID]?.prefix ?? settings.type}:${defaultSettings.labelPrefix}`);
+            updateLabelPrefix();
+            labelSetting.addText((text) => {
+                labelInput = text;
+                text.inputEl.classList.add("math-booster-label-form");
+                text.setValue(settings.label ?? "").onChange((value) => { settings.label = value.trim(); });
+            });
+        }
+
+        addFoldOptionSetting(contentEl, 'Collapse', (fold) => { settings.fold = fold }, settings.fold);
     }
+}
+
+
+function isRegExp(value: string): boolean {
+    try {
+        new RegExp(value);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function isInteger(value: string): boolean {
+    return /^\s*\d*\s*$/.test(value);
 }
 
 
@@ -129,11 +114,19 @@ export abstract class SettingsHelper<SettingsType = MathContextSettings | ExtraS
         this.settingRefs = {} as Record<keyof SettingsType, Setting>;
     }
 
+    /** Change a setting, or go back to the default if the value is undefined. */
+    protected set<K extends keyof SettingsType>(name: K, value: SettingsType[K] | undefined) {
+        if (value !== undefined) this.settings[name] = value;
+        else if (this.allowUnset) delete this.settings[name];
+        else this.settings[name] = this.defaultSettings[name];
+        this.plugin.requestSaveSettings();
+    }
+
     addClearButton(name: keyof SettingsType, setting: Setting, additionalCallback: () => void) {
         setting.addButton((button) => {
-            button.setButtonText("Clear").onClick(async () => {
-                delete this.settings[name];
-                additionalCallback();
+            button.setButtonText("Clear").onClick(() => {
+                additionalCallback(); // this can store the default value as if the user had chosen it
+                this.set(name, undefined);
             })
         });
     }
@@ -157,12 +150,8 @@ export abstract class SettingsHelper<SettingsType = MathContextSettings | ExtraS
                         : (this.settings[name] ?? this.defaultSettings[name]) as unknown as string
                 )
             );
-            dropdown.onChange(async (value: string): Promise<void> => {
-                if (this.allowUnset && !value) {
-                    delete this.settings[name];
-                } else {
-                    Object.assign(this.settings, { [name]: value });
-                }
+            dropdown.onChange((value) => {
+                this.set(name, (this.allowUnset && !value ? undefined : value) as SettingsType[typeof name] | undefined);
                 additionalOnChange?.();
             })
         });
@@ -170,7 +159,7 @@ export abstract class SettingsHelper<SettingsType = MathContextSettings | ExtraS
         return setting;
     }
 
-    addTextSetting(name: keyof SettingsType, prettyName: string, description?: string, number: boolean = false): Setting {
+    addTextSetting(name: keyof SettingsType, prettyName: string, description?: string, isValid?: (value: string) => boolean): Setting {
         const setting = new Setting(this.contentEl).setName(prettyName);
         if (description) {
             setting.setDesc(description);
@@ -180,12 +169,13 @@ export abstract class SettingsHelper<SettingsType = MathContextSettings | ExtraS
             textComponent = text;
             text.setPlaceholder(String(this.defaultSettings[name] ?? ""))
                 .setValue(String(this.settings[name] ?? ""))
-                .onChange((value: string) => {
-                    if (number) {
-                        Object.assign(this.settings, { [name]: +value });
-                    } else {
-                        Object.assign(this.settings, { [name]: value });
-                    }
+                .onChange((value) => {
+                    // Mark an invalid value, and don't use it
+                    const isInvalid = isValid !== undefined && !isValid(value);
+                    text.inputEl.toggleClass("cross-links-invalid", isInvalid);
+                    if (isInvalid) return;
+                    if (typeof this.defaultSettings[name] === "number") this.set(name, (value.trim() ? +value : undefined) as SettingsType[typeof name] | undefined);
+                    else this.set(name, value as SettingsType[typeof name]);
                 })
         });
         if (this.addClear) {
@@ -210,7 +200,7 @@ export abstract class SettingsHelper<SettingsType = MathContextSettings | ExtraS
                 toggle.setValue(this.settings[name] as unknown as boolean);
             }
             toggle.onChange((value) => {
-                Object.assign(this.settings, { [name]: value });
+                this.set(name, value as SettingsType[typeof name]);
                 additionalOnChange?.();
             });
         });
@@ -238,7 +228,7 @@ export abstract class SettingsHelper<SettingsType = MathContextSettings | ExtraS
                 slider.setValue(this.settings[name] as unknown as number);
             }
             slider.onChange((value) => {
-                Object.assign(this.settings, { [name]: value });
+                this.set(name, value as SettingsType[typeof name]);
             })
         });
         if (this.addClear) {
@@ -271,18 +261,18 @@ export class MathContextSettingsHelper extends SettingsHelper<MathContextSetting
     }
 
     onload() {
-        this.addHeading('Theorem callouts - general');
+        this.addHeading('Theorem Callouts: General');
 
         this.addProfileSetting();
-        const styleSetting = this.addDropdownSetting("theoremCalloutStyle", THEOREM_CALLOUT_STYLES, "Style", undefined, undefined, () => this.plugin.forceRerender());
+        const styleSetting = this.addDropdownSetting("theoremCalloutStyle", THEOREM_CALLOUT_STYLES, "Style");
         styleSetting.descEl.replaceChildren(
-            "Choose between your custom style and preset styles. You might need to reopen the notes or reload the app to see the changes. See the documentation for how to customize the appearance of theorem callouts. \"Custom\" is recommended, since it will give you the most control. You can view the CSS snippets for all the preset styles in the documentation or README on GitHub. The preset styles are only for a trial purpose, and they might not work well with some non-default themes.",
+            "Choose between your custom style and preset styles. See the documentation for how to customize the appearance of theorem callouts. \"Custom\" is recommended, since it will give you the most control. You can view the CSS snippets for all the preset styles in the documentation or README on GitHub. The preset styles are only for a trial purpose, and they might not work well with some non-default themes.",
         );
-        this.addToggleSetting("theoremCalloutFontInherit", "Don't override the app's font setting when using preset styles", "You will need to reload the note to see the changes.");
+        this.addToggleSetting("theoremCalloutFontInherit", "Don't override the app's font setting when using preset styles");
         this.addTextSetting("titleSuffix", "Title suffix", "Ex) \"\" > Definition 2 (Group) / \".\" > Definition 2 (Group).");
         this.addTextSetting("labelPrefix", "Pandoc label prefix", 'Useful for ensuring no label collision. Ex) When "Pandoc label prefix" = "foo:", A theorem with "Pandoc label" = "bar" is assigned "thm:foo:bar."');
 
-        this.addHeading('Theorem callouts - numbering');
+        this.addHeading('Theorem Callouts: Numbering');
 
         this.addToggleSetting(
             "inferNumberPrefix",
@@ -290,14 +280,14 @@ export class MathContextSettingsHelper extends SettingsHelper<MathContextSetting
             `Automatically infer a prefix from the note title or properties. See the documentation (Settings > Prefix inference) for an example.`
         );
         this.addTextSetting("inferNumberPrefixFromProperty", "Use property as source", "If set, use this property as the source of prefix inference. If not set, the note title will be used as the source.")
-        this.addTextSetting("inferNumberPrefixRegExp", "Regular expression for parsing");
+        this.addTextSetting("inferNumberPrefixRegExp", "Regular expression for parsing", undefined, isRegExp);
         this.addTextSetting("numberPrefix", "Manual prefix", "Even if \"Infer prefix from note title or properties\" is turned on, the inferred prefix will be overwritten by the value set here.");
         this.addTextSetting("numberSuffix", "Suffix");
-        this.addTextSetting("numberInit", "Initial count");
+        this.addTextSetting("numberInit", "Initial count", undefined, isInteger);
         this.addDropdownSetting("numberStyle", NUMBER_STYLES, "Style");
         this.addTextSetting("numberDefault", "Default value for the \"Number\" field of \"Insert theorem callout\" modal");
 
-        this.addHeading('Theorem callouts - referencing');
+        this.addHeading('Theorem Callouts: Referencing');
 
         this.addDropdownSetting("refFormat", THEOREM_REF_FORMATS, "Format");
         this.addDropdownSetting(
@@ -308,7 +298,7 @@ export class MathContextSettingsHelper extends SettingsHelper<MathContextSetting
         );
         this.addToggleSetting('ignoreMainTheoremCalloutWithoutTitle', 'Ignore a "main" theorem callout without its own title');
 
-        this.addHeading('Equations - numbering', ['equation-heading']);
+        this.addHeading('Equations: Numbering', ['equation-heading']);
 
         this.addToggleSetting("numberOnlyReferencedEquations", "Number only referenced equations");
         this.addToggleSetting(
@@ -317,24 +307,24 @@ export class MathContextSettingsHelper extends SettingsHelper<MathContextSetting
             `Automatically infer a prefix from the note title or properties.  See the documentation (Settings > Prefix inference) for an example.`
         );
         this.addTextSetting("inferEqNumberPrefixFromProperty", "Use property as source", "If set, use this property as the source of prefix inference. If not set, the note title will be used as the source.")
-        this.addTextSetting("inferEqNumberPrefixRegExp", "Regular expression for parsing");
+        this.addTextSetting("inferEqNumberPrefixRegExp", "Regular expression for parsing", undefined, isRegExp);
         this.addTextSetting("eqNumberPrefix", "Manual prefix", "Even if \"Infer prefix from note title\" is turned on, the inferred prefix will be overwritten by the value set here.");
         this.addTextSetting("eqNumberSuffix", "Suffix");
-        this.addTextSetting("eqNumberInit", "Initial count");
+        this.addTextSetting("eqNumberInit", "Initial count", undefined, isInteger);
         this.addDropdownSetting("eqNumberStyle", NUMBER_STYLES, "Style");
         this.addToggleSetting("lineByLine", "Number line by line in align");
 
-        this.addHeading('Equations - referencing');
+        this.addHeading('Equations: Referencing');
 
         this.addTextSetting("eqRefPrefix", "Prefix");
         this.addTextSetting("eqRefSuffix", "Suffix");
 
-        this.addHeading('Proofs (experimental)', ['proof-heading']);
+        this.addHeading('Proofs (Experimental)', ['proof-heading']);
 
         this.addTextSetting("beginProof", "Beginning of a proof");
         this.addTextSetting("endProof", "End of a proof");
 
-        this.addHeading('Search & link auto-completion - general')
+        this.addHeading('Search & Link Auto-Completion')
         this.addToggleSetting("insertSpace", "Append whitespace after inserted link");
     }
 
@@ -355,7 +345,7 @@ export class ExtraSettingsHelper extends SettingsHelper<ExtraSettings> {
     onload(): void {
         this.settingRefs["foldDefault"] = addFoldOptionSetting(
             this.contentEl, 'Default collapsibility when using the "Insert theorem callout" command', (fold) => {
-                this.settings.foldDefault = fold;
+                this.set("foldDefault", fold);
             }, this.defaultSettings.foldDefault);
         this.addToggleSetting("noteTitleInTheoremLink", "Show the note title at the head of a link to a theorem", "If turned on, a link to \"Theorem 1\" will look like \"Note title > Theorem 1\".");
         this.addToggleSetting("noteTitleInEquationLink", "Show the note title at the head of a link to an equation", "If turned on, a link to \"Eq.(1)\" will look like \"Note title > Eq.(1)\".");
@@ -363,7 +353,7 @@ export class ExtraSettingsHelper extends SettingsHelper<ExtraSettings> {
         this.addToggleSetting("showTheoremCalloutEditButton", "Show an edit button on a theorem callout");
         this.addToggleSetting("setOnlyTheoremAsMain", "If a note has only one theorem callout, automatically set it as main", 'Regardless of this setting, putting "%% main %%" or "%% main: true %%" in a theorem callout will set it as main one of the note, which means any link to that note will be displayed with the theorem\'s title. Enabling this option implicitly sets a theorem callout as main when it\'s the only one in the note.');
         this.addToggleSetting("setLabelInModal", "Show LaTeX/Pandoc label input form in theorem callout insert/edit modal");
-        this.addToggleSetting("enableProof", "Enable proof environment", `For example, you can replace a pair of inline codes \`${DEFAULT_SETTINGS.beginProof}\` & \`${DEFAULT_SETTINGS.endProof}\` with \"${DEFAULT_PROFILES[DEFAULT_SETTINGS.profile]?.body.proof.begin ?? 'Proof.'}\" & \"${DEFAULT_PROFILES[DEFAULT_SETTINGS.profile]?.body.proof.end ?? '◾'}\". You can style it with CSS snippets. See the documentation for the details.`, () => this.plugin.updateEditorExtensions());
+        this.addToggleSetting("enableProof", "Enable proof environment", `For example, you can replace a pair of inline codes \`${DEFAULT_SETTINGS.beginProof}\` & \`${DEFAULT_SETTINGS.endProof}\` with \"${DEFAULT_PROFILES[DEFAULT_SETTINGS.profile]?.body.proof.begin ?? 'Proof.'}\" & \"${DEFAULT_PROFILES[DEFAULT_SETTINGS.profile]?.body.proof.end ?? '◾'}\". You can style it with CSS snippets. See the documentation for the details.`);
 
         // Suggest
 
@@ -372,158 +362,52 @@ export class ExtraSettingsHelper extends SettingsHelper<ExtraSettings> {
         this.addDropdownSetting("searchMethod", ["Fuzzy", "Simple"], "Search method", "Fuzzy search is more flexible, but simple search is lighter-weight.");
         this.addToggleSetting("searchLabel", "Include theorem callout label for search target");
         this.addSliderSetting("upWeightRecent", { min: 0, max: 0.5, step: 0.01 }, "Up-weight recently opened notes by", "It takes effect only if \"Search only recently opened notes\" is turned off.");
-        this.addDropdownSetting("modifierToJump", ['Mod', 'Ctrl', 'Meta', 'Shift', 'Alt'], "Modifier key for jumping to suggestion", "Press Enter and this modifier key to jump to the currently selected suggestion. Changing this option requires to reloading " + this.plugin.manifest.name + " to take effect.");
-        this.addDropdownSetting("modifierToNoteLink", ['Mod', 'Ctrl', 'Meta', 'Shift', 'Alt'], "Modifier key for insert link to note", "Press Enter and this modifier key to insert a link to the note containing the currently selected item. Changing this option requires to reloading " + this.plugin.manifest.name + " to take effect.");
-        this.addToggleSetting("showModifierInstruction", "Show modifier key instruction", "Show the instruction for the modifier key at the bottom of suggestion box. " + `Changing this option requires to reloading ${this.plugin.manifest.name} to take effect.`);
+        this.addDropdownSetting("modifierToJump", ['Mod', 'Ctrl', 'Meta', 'Shift', 'Alt'], "Modifier key for jumping to suggestion", "Press Enter and this modifier key to jump to the currently selected suggestion.");
+        this.addDropdownSetting("modifierToNoteLink", ['Mod', 'Ctrl', 'Meta', 'Shift', 'Alt'], "Modifier key for insert link to note", "Press Enter and this modifier key to insert a link to the note containing the currently selected item.");
+        this.addToggleSetting("showModifierInstruction", "Show modifier key instruction");
         const list = this.settingRefs.modifierToJump.descEl.createEl("ul");
         list.createEl("li", { text: "Mod is Cmd on MacOS and Ctrl on other OS." });
         list.createEl("li", { text: "Meta is Cmd on MacOS and Win key on Windows." });
         this.addDropdownSetting("suggestLeafOption", LEAF_OPTIONS, "Opening option", "Specify how to open the selected suggestion.")
 
-        this.addHeading('Enhance Obsidian\'s built-in link auto-completion (experimental)')
+        this.addHeading('Obsidian\'s Built-in Link Auto-Completion (Experimental)')
             .setDesc('Configure how this plugin modifies the appearance of Obsidian\'s built-in link auto-completion (the one that pops up when you type "[["). This feature dives deep into Obsidian\'s internals, so it might break when Obsidian is updated. If you encounter any issue, please report it on GitHub.');
         this.addToggleSetting("showTheoremTitleinBuiltin", "Show theorem title");
         this.addToggleSetting("showTheoremContentinBuiltin", "Show theorem content", "Only effective when \"Show theorem title\" is turned on.");
 
-        this.addHeading('Configure this plugin\'s custom editor link auto-completion')
+        this.addHeading('Link Auto-Completion in the Editor')
             .setDesc(`It is recommended to turn off unnecessary auto-completions to improve performance.`);
 
         this.addTextSetting("autocompleteDvQuery", "Dataview query for editor link auto-completion", "Only LIST queries are supported.");
 
-        this.addHeading('Theorem & equation suggestion')
-        this.addHeading("From entire vault", ['editor-suggest-setting-indented-heading']);
-        this.addToggleSetting("enableSuggest", "Enable");
-        this.addTextSetting("triggerSuggest", "Trigger");
-        this.addHeading("From recently opened notes", ['editor-suggest-setting-indented-heading']);
-        this.addToggleSetting("enableSuggestRecentNotes", "Enable");
-        this.addTextSetting("triggerSuggestRecentNotes", "Trigger");
-        this.addHeading("From active note", ['editor-suggest-setting-indented-heading']);
-        this.addToggleSetting("enableSuggestActiveNote", "Enable");
-        this.addTextSetting("triggerSuggestActiveNote", "Trigger");
-        this.addHeading("From Dataview query", ['editor-suggest-setting-indented-heading']);
-        this.addToggleSetting("enableSuggestDataview", "Enable");
-        this.addTextSetting("triggerSuggestDataview", "Trigger");
+        this.addSuggestionSettings("Theorem & Equation Suggestions", "both");
+        this.addSuggestionSettings("Theorem Suggestions", "theorem");
+        this.addSuggestionSettings("Equation Suggestions", "equation");
+    }
 
-        this.addHeading('Theorem suggestion', ['editor-suggest-setting-heading']);
-        this.addHeading("From entire vault", ['editor-suggest-setting-indented-heading']);
-        this.addToggleSetting("enableTheoremSuggest", "Enable");
-        this.addTextSetting("triggerTheoremSuggest", "Trigger");
-        this.addHeading("From recently opened notes", ['editor-suggest-setting-indented-heading']);
-        this.addToggleSetting("enableTheoremSuggestRecentNotes", "Enable");
-        this.addTextSetting("triggerTheoremSuggestRecentNotes", "Trigger");
-        this.addHeading("From active note", ['editor-suggest-setting-indented-heading']);
-        this.addToggleSetting("enableTheoremSuggestActiveNote", "Enable");
-        this.addTextSetting("triggerTheoremSuggestActiveNote", "Trigger");
-        this.addHeading("From Dataview query", ['editor-suggest-setting-indented-heading']);
-        this.addToggleSetting("enableTheoremSuggestDataview", "Enable");
-        this.addTextSetting("triggerTheoremSuggestDataview", "Trigger");
-
-        this.addHeading('Equation suggestion', ['editor-suggest-setting-heading'])
-        this.addHeading("From entire vault", ['editor-suggest-setting-indented-heading']);
-        this.addToggleSetting("enableEquationSuggest", "Enable");
-        this.addTextSetting("triggerEquationSuggest", "Trigger");
-        this.addHeading("From recently opened notes", ['editor-suggest-setting-indented-heading']);
-        this.addToggleSetting("enableEquationSuggestRecentNotes", "Enable");
-        this.addTextSetting("triggerEquationSuggestRecentNotes", "Trigger");
-        this.addHeading("From active note", ['editor-suggest-setting-indented-heading']);
-        this.addToggleSetting("enableEquationSuggestActiveNote", "Enable");
-        this.addTextSetting("triggerEquationSuggestActiveNote", "Trigger");
-        this.addHeading("From Dataview query", ['editor-suggest-setting-indented-heading']);
-        this.addToggleSetting("enableEquationSuggestDataview", "Enable");
-        this.addTextSetting("triggerEquationSuggestDataview", "Trigger");
-
-        // projects
-        // this.addTextSetting("projectInfix", "Link infix", "Specify the infix to connect a project name and a theorem title or an equation number.");
-        // this.addTextSetting("projectSep", "Separator for nested projects");
-
-        // indexer/importer
-        // this.contentEl.createEl("h3", { text: "Indexing" });
-        this.addHeading('Indexing');
-
-        this.addSliderSetting('importerNumThreads', { min: 1, max: 10, step: 1 }, "Indexer threads", "The maximum number of thread used for indexing.");
-        this.addSliderSetting('importerUtilization', { min: 0.1, max: 1.0, step: 0.01 }, 'Indexer CPU utilization', "The CPU utilization that indexer threads should use.");
+    /** Add a setting for each search range, with a trigger and a toggle. */
+    private addSuggestionSettings(heading: string, type: QueryType) {
+        const names: Record<SearchRange, string> = {
+            vault: "Entire vault",
+            recent: "Recently opened notes",
+            active: "Active note",
+            dataview: "Dataview query",
+        };
+        this.addHeading(heading);
+        for (const { enable, trigger, range, queryType } of SUGGESTION_TRIGGERS) {
+            if (queryType !== type) continue;
+            const setting = this.addTextSetting(trigger, names[range]);
+            const updateState = (isEnabled: boolean) => setting.controlEl.querySelector("input")!.disabled = !isEnabled;
+            setting.addToggle((toggle) => {
+                toggle.setValue(this.settings[enable] ?? this.defaultSettings[enable]).onChange((value) => {
+                    this.set(enable, value);
+                    updateState(value);
+                });
+            });
+            updateState(this.settings[enable] ?? this.defaultSettings[enable]);
+        }
     }
 }
-
-
-// export class ProjectSettingsHelper {
-//     plugin: CrossLinksPlugin;
-//     file: TAbstractFile;
-
-//     constructor(public contentEl: HTMLElement, public parent: ContextSettingModal) {
-//         this.plugin = parent.plugin;
-//         this.file = parent.file;
-//     }
-
-//     makeSettingPane() {
-//         const project = this.plugin.projectManager.getProject(this.file);
-//         const noteOrFolder = this.file instanceof TFile ? "note" : "folder";
-//         let status = "";
-//         if (project) {
-//             if (project.root == this.file) {
-//                 status = `This ${noteOrFolder} is a project's root.`;
-//             } else {
-//                 status = `This ${noteOrFolder} belongs to the project "${project.name}" (root: ${project.root.path}).`;
-//             }
-//         } else {
-//             status = `This ${noteOrFolder} doesn't belong to any project.`;
-//         }
-
-//         this.contentEl.createEl("h4", {text: "Project (experimental)"})
-
-//         this.contentEl.createDiv({
-//             text: PROJECT_DESCRIPTION + " " + status,
-//             cls: ["setting-item-description", "math-booster-setting-item-description"]
-//         });
-//         this.addRootSetting();
-//         if (project) {
-//             this.addNameSetting(project);
-//         }
-//     }
-
-//     addRootSetting(): Setting | undefined {
-//         const prettyName = "Set as project root";
-//         const description = this.file instanceof TFile
-//             ? "If turned on, this file itself will be treated as a project."
-//             : "If turned on, all the files under this folder will be treated as a single project.";
-//         let index: AbstractFileIndex | undefined
-//         if (this.file instanceof TFile) {
-//             index = this.plugin.index.getNoteIndex(this.file)
-//         } else if (this.file instanceof TFolder) {
-//             index = this.plugin.index.getFolderIndex(this.file)
-//         }
-//         if (index) {
-//             const setting = new Setting(this.contentEl).setName(prettyName).setDesc(description);
-//             setting.addToggle((toggle) => {
-//                 toggle.setValue(index!.isProjectRoot)
-//                     .onChange((value) => {
-//                         if (value) {
-//                             this.plugin.projectManager.add(this.file);
-//                         } else {
-//                             this.plugin.projectManager.delete(this.file);
-//                         }
-//                         this.parent.close();
-//                         this.parent.open();
-//                     });
-//             });
-//             return setting;
-//         }
-//     }
-
-//     addNameSetting(project: Project): Setting {
-//         const prettyName = "Project name";
-//         const description = "A project name can contain inline math and doesn't have to be unique.";
-//         const setting = new Setting(this.contentEl).setName(prettyName).setDesc(description);
-
-//         setting.addText((text) => {
-//             text.setValue(project.name)
-//                 .onChange((value) => {
-//                     project.name = value;
-//                 })
-//         });
-//         return setting;
-//     }
-// }
 
 
 function addFoldOptionSetting(el: HTMLElement, name: string, onChange: (fold: FoldOption) => any, defaultValue?: FoldOption) {

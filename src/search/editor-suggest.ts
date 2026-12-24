@@ -1,9 +1,10 @@
-import { Editor, EditorPosition, EditorSuggest, EditorSuggestContext, EditorSuggestTriggerInfo, Keymap, UserEvent } from "obsidian";
+import { Editor, EditorPosition, EditorSuggest, EditorSuggestContext, EditorSuggestTriggerInfo, KeymapEventHandler } from "obsidian";
 
 import CrossLinksPlugin from "main";
 import { MathBlock } from "index/typings/markdown";
 import { MathSearchCore, SuggestParent, WholeVaultTheoremEquationSearchCore } from "./core";
 import { QueryType, SearchRange } from './core';
+import { SUGGESTION_TRIGGERS } from "settings/settings";
 
 
 export class LinkAutocomplete extends EditorSuggest<MathBlock> implements SuggestParent {
@@ -12,14 +13,19 @@ export class LinkAutocomplete extends EditorSuggest<MathBlock> implements Sugges
     core!: MathSearchCore;
     triggers!: Map<string, { range: SearchRange, queryType: QueryType }>;
 
-    /**
-     * @param type The type of the block to search for. See: index/typings/markdown.ts
-     */
+    private handlers: KeymapEventHandler[] = [];
+
     constructor(public plugin: CrossLinksPlugin) {
         super(plugin.app);
-        this.setTriggers();
         this.core = new WholeVaultTheoremEquationSearchCore(this);
-        this.core.setScope();
+        this.updateSettings();
+    }
+
+    /** Must be called when the settings have been changed. */
+    updateSettings() {
+        this.setTriggers();
+        this.handlers.forEach((handler) => this.scope.unregister(handler));
+        this.handlers = this.core.setScope();
     }
 
     get dvQuery(): string {
@@ -30,34 +36,28 @@ export class LinkAutocomplete extends EditorSuggest<MathBlock> implements Sugges
         return this.context;
     }
 
-    getSelectedItem(): MathBlock {
+    getSelectedItem(): MathBlock | null {
         // Reference: https://github.com/tadashi-aikawa/obsidian-various-complements-plugin/blob/be4a12c3f861c31f2be3c0f81809cfc5ab6bb5fd/src/ui/AutoCompleteSuggest.ts#L595-L619
-        const item = this.suggestions.values[this.suggestions.selectedItem];
-        if (!item) throw new Error('No item selected');
-        return item;
+        return this.suggestions.values[this.suggestions.selectedItem] ?? null;
     }
 
     onTrigger(cursor: EditorPosition, editor: Editor): EditorSuggestTriggerInfo | null {
+        const text = editor.getLine(cursor.line).slice(0, cursor.ch);
         for (const [trigger, { range, queryType }] of this.triggers) {
-            const text = editor.getLine(cursor.line);
             const index = text.lastIndexOf(trigger);
-            if (index >= 0) {
-                const query = text.slice(index + trigger.length);
-                if (query.startsWith("[[")) return null; // avoid conflict with the built-in link auto-completion
-                this.queryType = queryType;
-                this.range = range;
-                const core = MathSearchCore.getCore(this);
-                if (!core) return null;
-                this.core = core;
-                this.limit = this.plugin.extraSettings.suggestNumber;
-                return {
-                    start: { line: cursor.line, ch: index },
-                    end: cursor,
-                    query
-                };
-            }
-        }
+            if (index < 0) continue;
 
+            const query = text.slice(index + trigger.length);
+            // Avoid conflict with the built-in link auto-completion, and with LaTeX commands such as \ref{...}
+            if (query.startsWith("[[") || query.startsWith("{")) return null;
+            this.queryType = queryType;
+            this.range = range;
+            const core = MathSearchCore.getCore(this);
+            if (!core) return null;
+            this.core = core;
+            this.limit = this.plugin.extraSettings.suggestNumber;
+            return { start: { line: cursor.line, ch: index }, end: cursor, query };
+        }
         return null;
     }
 
@@ -70,53 +70,18 @@ export class LinkAutocomplete extends EditorSuggest<MathBlock> implements Sugges
     }
 
     selectSuggestion(item: MathBlock, evt: MouseEvent | KeyboardEvent): void {
-        this.core.selectSuggestion(item, evt);
+        this.core.selectSuggestion(item);
+        this.close();
     }
 
-    setTriggers() {
-        const unsortedTriggers = {} as Record<string, { range: SearchRange, queryType: QueryType }>;
-        if (this.plugin.extraSettings.enableSuggest) {
-            unsortedTriggers[this.plugin.extraSettings.triggerSuggest] = { range: "vault", queryType: "both" };
-        }
-        if (this.plugin.extraSettings.enableTheoremSuggest) {
-            unsortedTriggers[this.plugin.extraSettings.triggerTheoremSuggest] = { range: "vault", queryType: "theorem" };
-        }
-        if (this.plugin.extraSettings.enableEquationSuggest) {
-            unsortedTriggers[this.plugin.extraSettings.triggerEquationSuggest] = { range: "vault", queryType: "equation" };
-        }
-        if (this.plugin.extraSettings.enableSuggestRecentNotes) {
-            unsortedTriggers[this.plugin.extraSettings.triggerSuggestRecentNotes] = { range: "recent", queryType: "both" };
-        }
-        if (this.plugin.extraSettings.enableTheoremSuggestRecentNotes) {
-            unsortedTriggers[this.plugin.extraSettings.triggerTheoremSuggestRecentNotes] = { range: "recent", queryType: "theorem" };
-        }
-        if (this.plugin.extraSettings.enableEquationSuggestRecentNotes) {
-            unsortedTriggers[this.plugin.extraSettings.triggerEquationSuggestRecentNotes] = { range: "recent", queryType: "equation" };
-        }
-        if (this.plugin.extraSettings.enableSuggestActiveNote) {
-            unsortedTriggers[this.plugin.extraSettings.triggerSuggestActiveNote] = { range: "active", queryType: "both" };
-        }
-        if (this.plugin.extraSettings.enableTheoremSuggestActiveNote) {
-            unsortedTriggers[this.plugin.extraSettings.triggerTheoremSuggestActiveNote] = { range: "active", queryType: "theorem" };
-        }
-        if (this.plugin.extraSettings.enableEquationSuggestActiveNote) {
-            unsortedTriggers[this.plugin.extraSettings.triggerEquationSuggestActiveNote] = { range: "active", queryType: "equation" };
-        }
-        if (this.plugin.extraSettings.enableSuggestDataview) {
-            unsortedTriggers[this.plugin.extraSettings.triggerSuggestDataview] = { range: "dataview", queryType: "both" };
-        }
-        if (this.plugin.extraSettings.enableTheoremSuggestDataview) {
-            unsortedTriggers[this.plugin.extraSettings.triggerTheoremSuggestDataview] = { range: "dataview", queryType: "theorem" };
-        }
-        if (this.plugin.extraSettings.enableEquationSuggestDataview) {
-            unsortedTriggers[this.plugin.extraSettings.triggerEquationSuggestDataview] = { range: "dataview", queryType: "equation" };
-        }
-        const sortedTriggers = new Map<string, { range: SearchRange, queryType: QueryType }>;
-
-        Object.entries(unsortedTriggers)
-            .sort((a, b) => b[0].length - a[0].length) // sort by descending order of trigger length
-            .forEach(([k, v]) => sortedTriggers.set(k, v));
-
-        this.triggers = sortedTriggers;
+    private setTriggers() {
+        const { extraSettings } = this.plugin;
+        this.triggers = new Map(
+            SUGGESTION_TRIGGERS
+                .filter(({ enable, trigger }) => extraSettings[enable] && extraSettings[trigger])
+                // Check longer triggers first, because e.g. "\ref:a" starts with "\ref"
+                .sort((a, b) => extraSettings[b.trigger].length - extraSettings[a.trigger].length)
+                .map(({ trigger, range, queryType }) => [extraSettings[trigger], { range, queryType }])
+        );
     }
 }

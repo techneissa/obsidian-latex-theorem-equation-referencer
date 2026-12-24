@@ -1,5 +1,4 @@
-import { EditorView } from '@codemirror/view';
-import { BlockSubpathResult, CachedMetadata, Component, HeadingSubpathResult, MarkdownPostProcessorContext, MarkdownView, Modifier, Platform, Plugin, Pos, SectionCache, parseLinktext, resolveSubpath } from "obsidian";
+import { CachedMetadata, MarkdownView, Modifier, Platform, Pos } from "obsidian";
 import { App, TAbstractFile, TFile, TFolder } from "obsidian";
 import { locToEditorPosition } from 'utils/editor';
 import { LeafArgs } from 'typings/type';
@@ -27,7 +26,7 @@ export function getAncestors(file: TAbstractFile): TAbstractFile[] {
     let ancestor: TAbstractFile | null = file;
     while (ancestor) {
         ancestors.push(ancestor);
-        if (file instanceof TFolder && file.isRoot()) {
+        if (ancestor instanceof TFolder && ancestor.isRoot()) {
             break;
         }
         ancestor = ancestor.parent;
@@ -44,17 +43,16 @@ export function isEqualToOrChildOf(file1: TAbstractFile, file2: TAbstractFile): 
         return true;
     }
     let ancestor = file1.parent;
-    while (true) {
+    while (ancestor) {
         if (ancestor == file2) {
             return true;
         }
-        if (ancestor) {
-            if (ancestor.isRoot()) {
-                return false;
-            }
-            ancestor = ancestor.parent
+        if (ancestor.isRoot()) {
+            return false;
         }
+        ancestor = ancestor.parent;
     }
+    return false;
 }
 
 export function getFile(app: App): TAbstractFile {
@@ -64,27 +62,6 @@ export function getFile(app: App): TAbstractFile {
 //////////////////////
 // Cache & metadata //
 //////////////////////
-
-export function getSectionCacheFromPos(cache: CachedMetadata, pos: number, type: string): SectionCache | undefined {
-    // pos: CodeMirror offset units
-    if (cache.sections) {
-        const sectionCache = Object.values(cache.sections).find((sectionCache) =>
-            sectionCache.type == type
-            && (sectionCache.position.start.offset == pos || sectionCache.position.end.offset == pos)
-        );
-        return sectionCache;
-    }
-}
-
-export function getSectionCacheOfDOM(el: HTMLElement, type: string, view: EditorView, cache: CachedMetadata) {
-    const pos = view.posAtDOM(el);
-    return getSectionCacheFromPos(cache, pos, type);
-}
-
-export function getSectionCacheFromMouseEvent(event: MouseEvent, type: string, view: EditorView, cache: CachedMetadata) {
-    const pos = view.posAtCoords(event) ?? view.posAtCoords(event, false);
-    return getSectionCacheFromPos(cache, pos, type);
-}
 
 export function getProperty(app: App, file: TFile, name: string) {
     return app.metadataCache.getFileCache(file)?.frontmatter?.[name];
@@ -106,30 +83,12 @@ export function getPropertyOrLinkTextInProperty(app: App, file: TFile, name: str
 }
 
 export function generateBlockID(cache: CachedMetadata, length: number = 6): string {
-    let id = '';
-
     while (true) {
         // Reference: https://stackoverflow.com/a/58326357/13613783
-        id = [...Array(length)].map(() => Math.floor(Math.random() * 16).toString(16)).join('');
-        if (cache?.blocks && id in cache.blocks) {
-            continue;
-        } else {
-            break;
-        }
+        const id = [...Array(length)].map(() => Math.floor(Math.random() * 16).toString(16)).join('');
+        if (!cache.blocks || !(id in cache.blocks)) return id;
     }
-    return id;
 }
-
-export function resolveLinktext(app: App, linktext: string, sourcePath: string): { file: TFile, subpathResult: HeadingSubpathResult | BlockSubpathResult | null } | null {
-    const { path, subpath } = parseLinktext(linktext);
-    const targetFile = app.metadataCache.getFirstLinkpathDest(path, sourcePath);
-    if (!targetFile) return null;
-    const targetCache = app.metadataCache.getFileCache(targetFile);
-    if (!targetCache) return null;
-    const result = resolveSubpath(targetCache, subpath);
-    return { file: targetFile, subpathResult: result };
-}
-
 
 ///////////////////
 // Markdown view //
@@ -166,17 +125,6 @@ export async function openFileAndSelectPosition(app: App, file: TFile, position:
     }
 }
 
-export function findBlockFromReadingViewDom(sizerEl: HTMLElement, cb: (div: HTMLElement, index: number) => boolean): HTMLElement | undefined {
-    let index = 0;
-    for (const div of sizerEl.querySelectorAll<HTMLElement>(':scope > div')) {
-        if (div.classList.contains('markdown-preview-pusher')) continue;
-        if (div.classList.contains('mod-header')) continue;
-        if (div.classList.contains('mod-footer')) continue;
-
-        if (cb(div, index++)) return div;
-    }
-}
-
 /**
  * Given a HTMLElement passed to a MarkdownPostProcessor, check if the current context is PDF export of not.
  */
@@ -195,11 +143,6 @@ export function isPdfExport(el: HTMLElement): boolean {
 // Others //
 ////////////
 
-// compare the version of given plugin and the required version
-export function isPluginOlderThan(plugin: Plugin, version: string): boolean {
-    return plugin.manifest.version.localeCompare(version, undefined, { numeric: true }) < 0;
-}
-
 export function getModifierNameInPlatform(mod: Modifier): string {
     if (mod == "Mod") {
         return Platform.isMacOS || Platform.isIosApp ? "⌘" : "ctrl";
@@ -214,22 +157,4 @@ export function getModifierNameInPlatform(mod: Modifier): string {
         return Platform.isMacOS || Platform.isIosApp ? "⌘" : Platform.isWin ? "win" : "meta";
     }
     return "ctrl";
-}
-
-
-export class MutationObservingChild extends Component {
-    observer: MutationObserver;
-
-    constructor(public targetEl: HTMLElement, public callback: MutationCallback, public options: MutationObserverInit) {
-        super();
-        this.observer = new MutationObserver(callback);
-    }
-
-    onload() {
-        this.observer.observe(this.targetEl, this.options);
-    }
-
-    onunload() {
-        this.observer.disconnect();
-    }
 }

@@ -1,29 +1,27 @@
-import { MarkdownView, Plugin, TFile } from 'obsidian';
+import { MarkdownView, Plugin, TFile, TFolder, debounce, loadMathJax } from 'obsidian';
 import { StateField, Extension, RangeSet } from '@codemirror/state';
 
-import * as MathLinks from 'obsidian-mathlinks';
-
 import { MathContextSettings, DEFAULT_SETTINGS, ExtraSettings, DEFAULT_EXTRA_SETTINGS, UNION_TYPE_MATH_CONTEXT_SETTING_KEYS, UNION_TYPE_EXTRA_SETTING_KEYS } from 'settings/settings';
+import { completeProfiles } from 'settings/profile';
 import { MathSettingTab } from "settings/tab";
-import { CleverefProvider } from 'cleveref';
+import { MathLinksConnection, createLinkRefresher } from 'mathlinks';
 import { createTheoremCalloutPostProcessor } from 'theorem-callouts/renderer';
 import { createTheoremCalloutNumberingViewPlugin } from 'theorem-callouts/view-plugin';
 import { ContextSettingModal, TheoremCalloutModal } from 'settings/modals';
 import { createEquationNumberProcessor } from 'equations/reading-view';
-import { createEquationNumberPlugin } from 'equations/live-preview';
-import { getMarkdownPreviewViewEl, getMarkdownSourceViewEl, isPluginOlderThan } from 'utils/obsidian';
+import { createEquationNumberPlugin, registerIndexListenerForEditors } from 'equations/live-preview';
+import { getMarkdownPreviewViewEl, getMarkdownSourceViewEl } from 'utils/obsidian';
 import { getProfile, staticifyEqNumber, insertDisplayMath, insertTheoremCallout, insertProof } from 'utils/plugin';
+import { clearRenderedMath } from 'utils/render';
 import { MathIndexManager } from 'index/manager';
 import { MigrationModal } from 'notice';
 import { LinkAutocomplete } from 'search/editor-suggest';
 import { MathSearchModal } from 'search/modal';
 import { TheoremCalloutInfo, createTheoremCalloutsField } from 'theorem-callouts/state-field';
 import { patchLinkCompletion } from 'patches/link-completion';
-import { patchPagePreview } from 'patches/page-preview';
+import { trackHoveredLink } from 'patches/page-preview';
 import { createProofDecoration } from 'proof/live-preview';
 import { createProofProcessor } from 'proof/reading-view';
-import { MathBlock } from 'index/typings/markdown';
-import { debounce } from 'utils/debounce';
 
 
 export const VAULT_ROOT = '/';
@@ -34,142 +32,80 @@ export default class CrossLinksPlugin extends Plugin {
 	extraSettings!: ExtraSettings;
 	excludedFiles!: string[];
 	indexManager!: MathIndexManager;
-	editorExtensions!: Extension[];
+	editorExtensions: Extension[] = [];
 	theoremCalloutsField!: StateField<RangeSet<TheoremCalloutInfo>>;
-	// proofPositionField: StateField<ProofPosition[]>;
 	lastHoverLinktext: string | null = null;
-	private filesNeedingRerender: Set<string> = new Set();
-	private debouncedForceRerender!: ReturnType<typeof debounce>;
+	/** Displays the names of theorems and equations in links. */
+	mathLinks = new MathLinksConnection(this);
+	private linkAutocomplete!: LinkAutocomplete;
+	private isUnloaded = false;
+
+	/** Save the settings after the user has stopped changing them for a moment. */
+	requestSaveSettings = debounce(() => this.saveSettings(), 1000, true);
 
 	async onload() {
-
-		/** Settings */
-
-		const data = await this.loadData();
-		const first = data === null;
-		const { version } = data ?? {};
-
 		await this.loadSettings();
-		await this.saveSettings();
 		this.addSettingTab(new MathSettingTab(this.app, this));
 
-		/** Initialize debounced rerender */
-		this.debouncedForceRerender = debounce(() => this.forceRerender(), 100);
+		this.addChild(this.indexManager = new MathIndexManager(this));
+		(window as any)['crossLinksIndex'] = this.indexManager.index;
+		this.register(() => delete (window as any)['crossLinksIndex']);
 
-		/** Indexing */
-
-		this.addChild((this.indexManager = new MathIndexManager(this, this.extraSettings)));
-		// @ts-ignore
-		(window['crossLinksIndex'] = this.indexManager.index) && this.register(() => delete window['crossLinksIndex'])
-
-
-		this.registerEvent(
-			this.indexManager.on("local-settings-updated", async (file) => {
-				// Add profile's tags as CSS classes
-				this.app.workspace.iterateRootLeaves((leaf) => {
-					if (leaf.view instanceof MarkdownView) {
-						this.setProfileTagAsCSSClass(leaf.view);
-					}
-				});
-			})
-		);
-
-		this.registerEvent(
-			this.indexManager.on("global-settings-updated", async () => {
-				// Add profile's tags as CSS classes
-				this.app.workspace.iterateRootLeaves((leaf) => {
-					if (leaf.view instanceof MarkdownView) {
-						this.setProfileTagAsCSSClass(leaf.view);
-					}
-				});
-			})
-		);
-
-
-		this.registerEvent(
-			this.app.workspace.on("active-leaf-change", (leaf) => {
-				if (leaf?.view instanceof MarkdownView) {
-					this.setProfileTagAsCSSClass(leaf.view);
-				}
-			})
-		);
-
-
-		/** Commands */
 		this.registerCommands();
 
-
-		/** Editor Extensions */
-		this.editorExtensions = []
+		// Editor extensions
 		this.registerEditorExtension(this.editorExtensions);
+		registerIndexListenerForEditors(this);
 		this.updateEditorExtensions();
 
+		// Theorem/equation link autocompletion
+		this.linkAutocomplete = new LinkAutocomplete(this);
+		this.registerEditorSuggest(this.linkAutocomplete);
 
-		/** Theorem/equation link autocompletion */
-		this.updateLinkAutocomplete();
-
-		/** Markdown post processors */
-
-		// theorem callouts
+		// Reading view
 		this.registerMarkdownPostProcessor(createTheoremCalloutPostProcessor(this));
-
-		// equation numbers
 		this.registerMarkdownPostProcessor(createEquationNumberProcessor(this));
-
-		// proof environments
 		this.registerMarkdownPostProcessor(createProofProcessor(this));
 
-		// patch hover page preview to display theorem numbers in it
-		this.lastHoverLinktext = null;
-		
-		/** Consolidated onLayoutReady - runs all initialization that needs layout to be ready */
-		this.app.workspace.onLayoutReady(async () => {
-			// Initialize index manager
-			await this.indexManager.initialize();
-
-			// Add MathLinks provider (optional)
-			try {
-				const mathLinksPlugin = this.app.plugins.getPlugin('mathlinks');
-				if (mathLinksPlugin) {
-					this.addChild(
-						MathLinks.addProvider(this.app, (mathLinks) => new CleverefProvider(mathLinks, this))
-					);
-				}
-			} catch (error) {
-				console.warn('Cross-Links: MathLinks plugin not available, clever referencing disabled');
-			}
-
-			// Add profile's tags as CSS classes
-			this.app.workspace.iterateRootLeaves((leaf) => {
-				if (leaf.view instanceof MarkdownView) {
-					this.setProfileTagAsCSSClass(leaf.view);
-				}
-			});
-
-			// Patch link completion
-			patchLinkCompletion(this);
-
-			// Patch page preview
-			patchPagePreview(this);
-
-			// Force rerender after everything is ready
-			this.forceRerender();
+		// Add profile's tags as CSS classes
+		const updateCssClasses = () => this.app.workspace.getLeavesOfType('markdown').forEach(({ view }) => {
+			if (view instanceof MarkdownView) this.setProfileTagAsCSSClass(view);
 		});
+		this.registerEvent(this.indexManager.on("local-settings-updated", updateCssClasses));
+		this.registerEvent(this.indexManager.on("global-settings-updated", updateCssClasses));
+		this.registerEvent(this.app.workspace.on("file-open", updateCssClasses));
+		this.registerEvent(this.app.workspace.on("layout-change", updateCssClasses));
 
-		/** File menu */
+		this.registerEvent(this.app.workspace.on("layout-change", () => this.mathLinks.connect()));
+
+		trackHoveredLink(this);
 
 		this.registerEvent(
 			this.app.workspace.on("file-menu", (menu, file) => {
-				menu.addSeparator()
-					.addItem((item) => {
-						item.setTitle(`${this.manifest.name}: Open local settings`)
-							.onClick(() => {
-								new ContextSettingModal(this.app, this, file).open();
-							});
-					})
-					.addSeparator();
+				if (!(file instanceof TFolder || file instanceof TFile && file.extension === 'md')) return;
+				menu.addItem((item) => {
+					item.setTitle(`${this.manifest.name}: Open local settings`)
+						.setIcon('settings-2')
+						.onClick(() => new ContextSettingModal(this.app, this, file).open());
+				});
 			})
 		);
+
+		this.app.workspace.onLayoutReady(() => {
+			if (this.isUnloaded) return;
+			loadMathJax(); // for showing math in titles and suggestions even if no note with math is open
+			this.mathLinks.connect();
+			patchLinkCompletion(this);
+			this.indexManager.initialize();
+			updateCssClasses();
+			this.forceRerender(); // for the notes opened before this plugin was loaded
+		});
+	}
+
+	onunload() {
+		this.isUnloaded = true;
+		this.requestSaveSettings.run();
+		clearRenderedMath();
 	}
 
 	async loadSettings() {
@@ -179,10 +115,7 @@ export default class CrossLinksPlugin extends Plugin {
 			this.excludedFiles = [];
 
 			const loadedData = await this.loadData();
-			if (!loadedData) {
-				console.log("Cross-Links: No saved settings found, using defaults");
-				return;
-			}
+			if (!loadedData) return; // installed for the first time
 
 			// Validate loaded data structure
 			if (typeof loadedData !== 'object') {
@@ -239,6 +172,8 @@ export default class CrossLinksPlugin extends Plugin {
 				}
 			}
 
+			completeProfiles(this.extraSettings.profiles);
+
 			// Load excluded files
 			if (Array.isArray(excludedFiles)) {
 				this.excludedFiles = excludedFiles;
@@ -262,34 +197,29 @@ export default class CrossLinksPlugin extends Plugin {
 		}
 	}
 
-	updateLinkAutocomplete() {
-		// reset editor suggest(s) registered by this plugin
-		const suggestManager = (this.app.workspace as any).editorSuggest;
-		for (const suggest of suggestManager.suggests) {
-			if (suggest instanceof LinkAutocomplete) suggestManager.removeSuggest(suggest);
-		}
-
-		this.registerEditorSuggest(new LinkAutocomplete(this));
+	/** Must be called when the user has changed the global settings. */
+	applySettings() {
+		this.saveSettings();
+		this.linkAutocomplete.updateSettings();
+		this.updateEditorExtensions();
+		this.indexManager.trigger('global-settings-updated');
+		this.forceRerender();
 	}
 
 	setProfileTagAsCSSClass(view: MarkdownView) {
 		if (!view.file) return;
-		const profile = getProfile(this, view.file);
-		if (!profile) return;
+		const tags = getProfile(this, view.file)?.meta.tags ?? [];
 		const classes = [
-			...profile.meta.tags.map((tag) => `math-booster-${tag}`), // legacy support
-			...profile.meta.tags.map((tag) => `latex-referencer-${tag}`), // legacy support
-			...profile.meta.tags.map((tag) => `cross-links-${tag}`),
+			...tags.map((tag) => `math-booster-${tag}`), // legacy support
+			...tags.map((tag) => `latex-referencer-${tag}`), // legacy support
+			...tags.map((tag) => `cross-links-${tag}`),
 		];
 		for (const el of [getMarkdownSourceViewEl(view), getMarkdownPreviewViewEl(view)]) {
-			if (el) {
-				el.classList.forEach((cls) => {
-					if (cls.startsWith("math-booster-") || cls.startsWith("latex-referencer-") || cls.startsWith("cross-links-")) {
-						el.classList.remove(cls);
-					}
-				});
-				el?.addClass(...classes);
+			if (!el) continue;
+			for (const cls of Array.from(el.classList)) {
+				if (/^(math-booster|latex-referencer|cross-links)-/.test(cls)) el.classList.remove(cls);
 			}
+			el.classList.add(...classes);
 		}
 	}
 
@@ -303,12 +233,12 @@ export default class CrossLinksPlugin extends Plugin {
 		// equation numbers
 		this.editorExtensions.push(createEquationNumberPlugin(this));
 
+		// links
+		this.editorExtensions.push(createLinkRefresher(this.mathLinks));
+
 		// proofs
 		if (this.extraSettings.enableProof) {
 			this.editorExtensions.push(createProofDecoration(this));
-			// this.editorExtensions.push(this.proofPositionField = proofPositionFieldFactory(this));
-			// this.editorExtensions.push(proofDecorationFactory(this));
-			// this.editorExtensions.push(proofFoldFactory(this));
 		}
 
 		this.app.workspace.updateOptions();
@@ -333,7 +263,7 @@ export default class CrossLinksPlugin extends Plugin {
 						(config) => {
 							insertTheoremCallout(editor, config);
 						},
-						"Insert", "Insert theorem callout",
+						"Insert", "Insert Theorem Callout",
 					).open();
 				}
 
@@ -352,11 +282,11 @@ export default class CrossLinksPlugin extends Plugin {
 		this.addCommand({
 			id: 'open-local-settings-for-current-note',
 			name: 'Open local settings for the current note',
-			callback: () => {
-				const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-				if (view?.file) {
-					new ContextSettingModal(this.app, this, view.file).open();
-				}
+			checkCallback: (checking) => {
+				const file = this.app.workspace.getActiveViewOfType(MarkdownView)?.file;
+				if (!file) return false;
+				if (!checking) new ContextSettingModal(this.app, this, file).open();
+				return true;
 			}
 		});
 
@@ -369,9 +299,11 @@ export default class CrossLinksPlugin extends Plugin {
 		this.addCommand({
 			id: 'convert-equation-number-to-tag',
 			name: 'Convert equation numbers in the current note to static \\tag{}',
-			callback: () => {
+			checkCallback: (checking) => {
 				const file = this.app.workspace.getActiveFile();
-				if (file) staticifyEqNumber(this, file);
+				if (file?.extension !== 'md') return false;
+				if (!checking) staticifyEqNumber(this, file);
+				return true;
 			}
 		});
 
@@ -384,57 +316,13 @@ export default class CrossLinksPlugin extends Plugin {
 		});
 	}
 
-	/**
-	 * Optimized force rerender that only re-renders leaves with math content
-	 * or specific files that need updating
-	 */
-	forceRerender(specificFiles?: Set<string>) {
-		try {
-			// If we have specific files needing rerender, use those
-			const filesToRerender = specificFiles || this.filesNeedingRerender;
-			
-			// If no specific files and no files marked for rerender, skip
-			if (filesToRerender.size === 0) {
-				return;
-			}
-
-			for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
-				const view = leaf.view as MarkdownView;
-				
-				// Skip if no file
-				if (!view.file) continue;
-
-				// Only rerender files that are marked for rerender or specifically requested
-				if (!filesToRerender.has(view.file.path)) {
-					continue;
-				}
-
-				// Rerender the preview mode
-				const state = view.getEphemeralState();
-				view.previewMode.rerender(true);
-				view.setEphemeralState(state);
-			}
-
-			// Clear the files needing rerender set
-			this.filesNeedingRerender.clear();
-		} catch (error) {
-			console.error("Cross-Links: Error in forceRerender:", error);
+	/** Re-render the reading views of all open notes. */
+	forceRerender() {
+		for (const { view } of this.app.workspace.getLeavesOfType('markdown')) {
+			if (!(view instanceof MarkdownView)) continue;
+			const state = view.getEphemeralState();
+			view.previewMode.rerender(true);
+			view.setEphemeralState(state);
 		}
-	}
-
-	/**
-	 * Mark a file as needing rerender and trigger debounced rerender
-	 */
-	markForRerender(file: TFile) {
-		this.filesNeedingRerender.add(file.path);
-		this.debouncedForceRerender();
-	}
-
-	onunload() {
-		// Clean up debounced function to prevent memory leaks
-		if (this.debouncedForceRerender) {
-			this.debouncedForceRerender.cancel();
-		}
-		super.onunload();
 	}
 }

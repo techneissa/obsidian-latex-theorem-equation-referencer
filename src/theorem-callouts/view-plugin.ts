@@ -1,43 +1,57 @@
 import { PluginValue, EditorView, ViewUpdate, ViewPlugin } from '@codemirror/view';
 
 import CrossLinksPlugin from 'main';
-import { MathIndex } from 'index/math-index';
+import { THEOREM_INDEX, isNestedCallout } from './renderer';
 
 
+/** Passes the index of each theorem callout in Live Preview to the renderer. */
 export const createTheoremCalloutNumberingViewPlugin = (plugin: CrossLinksPlugin) => ViewPlugin.fromClass(
     class implements PluginValue {
-        index: MathIndex = plugin.indexManager.index;
-        private updateTimer: number | null = null;
+        private timer: number | null = null;
 
         constructor(public view: EditorView) {
-            // Wait until the initial rendering is done so that we can find the callout elements using querySelectorAll(). 
-            this.updateTimer = window.setTimeout(() => this._update(view));
+            this.schedule();
         }
 
         update(update: ViewUpdate) {
-            this._update(update.view);
+            if (update.docChanged || update.viewportChanged || update.geometryChanged || update.selectionSet) this.schedule();
         }
 
-        _update(view: EditorView) {
-            const infos = view.state.field(plugin.theoremCalloutsField);
+        /** Wait until the callouts have been rendered. */
+        schedule() {
+            if (this.timer !== null) return;
+            this.timer = window.setTimeout(() => {
+                this.timer = null;
+                this.updateIndices();
+            });
+        }
+
+        updateIndices() {
+            const { view } = this;
+            const infos = view.state.field(plugin.theoremCalloutsField, false);
+            if (!infos?.size) return;
 
             for (const calloutEl of view.contentDOM.querySelectorAll<HTMLElement>('.callout.theorem-callout')) {
-                const pos = view.posAtDOM(calloutEl);
-                const iter = infos.iter(pos);
-                if (iter.from !== pos) continue; // insertion or deletion occured before this callout, and the posAtDom is out-dated for some reasons: do not update the theorem number
-                
-                const index = iter.value?.index;
-                if (typeof index === 'number') calloutEl.setAttribute('data-theorem-index', String(index));
-                else calloutEl.removeAttribute('data-theorem-index');
+                // Embedded callouts belong to another note
+                if (isNestedCallout(calloutEl) || calloutEl.closest('.internal-embed')) continue;
+
+                let pos: number;
+                try {
+                    pos = view.posAtDOM(calloutEl);
+                } catch {
+                    continue; // the element is about to be removed from the editor
+                }
+                const info = infos.iter(pos);
+                if (info.from !== pos) continue;
+
+                const index = info.value?.index ?? null;
+                if (index === null) calloutEl.removeAttribute(THEOREM_INDEX);
+                else if (calloutEl.getAttribute(THEOREM_INDEX) !== String(index)) calloutEl.setAttribute(THEOREM_INDEX, String(index));
             }
         }
 
         destroy() {
-            // Clean up timer to prevent memory leaks
-            if (this.updateTimer !== null) {
-                window.clearTimeout(this.updateTimer);
-                this.updateTimer = null;
-            }
+            if (this.timer !== null) window.clearTimeout(this.timer);
         }
     }
 );

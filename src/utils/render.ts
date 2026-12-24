@@ -1,51 +1,90 @@
-import { Component, MarkdownRenderer, renderMath } from "obsidian";
+import { App, Component, MarkdownRenderer, finishRenderMath, renderMath } from "obsidian";
 
-export function renderTextWithMath(source: string): (HTMLElement | string)[] {
-    // Obsidian API's renderMath only can render math itself, but not a text with math in it.
-    // e.g., it can handle "\\sqrt{x}", but cannot "$\\sqrt{x}$ is a square root"
+/** Rendered math by its source, from the least to the most recently used. Suggestions show the same math again and again. */
+const cache: Map<string, HTMLElement> = new Map();
+const CACHE_SIZE = 300;
 
-    const elements: (HTMLElement | string)[] = [];
+/** Work on rendering for this long at a time, to keep typing and scrolling smooth. */
+const TIME_SLICE_MS = 6;
+let usedTime = 0;
+let queue: { el: HTMLElement, source: string }[] = [];
+let timer: number | null = null;
 
-    const mathPattern = /\$(.*?[^\s])\$/g;
-    let result;
-    let textFrom = 0;
-    let textTo = 0;
-    while ((result = mathPattern.exec(source)) !== null) {
-        const mathString = result[1];
-        if (!mathString) continue;
-        textTo = result.index;
-        if (textTo > textFrom) {
-            elements.push(source.slice(textFrom, textTo));
+/** Render math, or show its source if MathJax can't render it (e.g. because it is not loaded yet). */
+export function tryRenderMath(source: string, display: boolean): HTMLElement {
+    const key = (display ? "$$" : "$") + source;
+    let el = cache.get(key);
+    if (!el) {
+        try {
+            el = renderMath(source, display);
+        } catch {
+            return createSpan({ text: source });
         }
-        textFrom = mathPattern.lastIndex;
-
-        const mathJaxEl = renderMath(mathString, false);
-
-        const mathSpan = createSpan({ cls: ["math", "math-inline", "is-loaded"] });
-        mathSpan.replaceChildren(mathJaxEl);
-        elements.push(mathSpan);
+        // Loads the styles for the characters used above. Obsidian combines the calls made in a short period.
+        finishRenderMath();
     }
-
-    if (textFrom < source.length) {
-        elements.push(source.slice(textFrom));
-    }
-
-    return elements;
+    cache.delete(key);
+    cache.set(key, el);
+    if (cache.size > CACHE_SIZE) cache.delete(cache.keys().next().value!);
+    return el.cloneNode(true) as HTMLElement;
 }
 
 /**
- * Easy-to-use version of MarkdownRenderer.renderMarkdown.
- * @param markdown 
- * @param sourcePath 
- * @param component - Typically you can just pass the plugin instance. 
- * @returns 
+ * Render display math into an element that is part of a long list.
+ * If the list takes too long, the source is shown first, and the math follows as soon as there is time.
  */
-export async function renderMarkdown(markdown: string, sourcePath: string, component: Component): Promise<NodeList | undefined> {
-    const el = createSpan();
-    await MarkdownRenderer.renderMarkdown(markdown, el, sourcePath, component);
-    for (const child of el.children) {
-        if (child.tagName == "P") {
-            return child.childNodes;
-        }
+export function renderMathInList(el: HTMLElement, source: string) {
+    if (cache.has("$$" + source) || usedTime < TIME_SLICE_MS) {
+        const start = performance.now();
+        el.replaceChildren(tryRenderMath(source, true));
+        usedTime += performance.now() - start;
+    } else {
+        el.setText(source);
+        queue.push({ el, source });
     }
+    timer ??= window.setTimeout(renderQueue);
+}
+
+function renderQueue() {
+    timer = null;
+    usedTime = 0;
+    // Skip the items of a list that has been replaced in the meantime
+    queue = queue.filter(({ el }) => el.isConnected);
+    while (queue.length && usedTime < TIME_SLICE_MS) {
+        const { el, source } = queue.shift()!;
+        const start = performance.now();
+        el.replaceChildren(tryRenderMath(source, true));
+        usedTime += performance.now() - start;
+    }
+    if (queue.length) timer = window.setTimeout(renderQueue);
+}
+
+export function clearRenderedMath() {
+    if (timer !== null) window.clearTimeout(timer);
+    timer = null;
+    queue = [];
+    cache.clear();
+}
+
+/** Obsidian's renderMath can't handle a text with math in it, such as "$\\sqrt{x}$ is a square root". */
+export function renderTextWithMath(source: string): (HTMLElement | string)[] {
+    const elements: (HTMLElement | string)[] = [];
+    let position = 0;
+    for (const match of source.matchAll(/(?<!\\)\$(.*?[^\s\\])\$/g)) {
+        if (match.index > position) elements.push(source.slice(position, match.index));
+        position = match.index + match[0].length;
+
+        const mathSpan = createSpan({ cls: ["math", "math-inline", "is-loaded"] });
+        mathSpan.replaceChildren(tryRenderMath(match[1]!, false));
+        elements.push(mathSpan);
+    }
+    if (position < source.length) elements.push(source.slice(position));
+    return elements;
+}
+
+/** Render markdown consisting of a single paragraph, and return the content of the paragraph. */
+export async function renderInlineMarkdown(app: App, markdown: string, sourcePath: string, component: Component): Promise<ChildNode[]> {
+    const el = createDiv();
+    await MarkdownRenderer.render(app, markdown, el, sourcePath, component);
+    return Array.from((el.querySelector(":scope > p") ?? el).childNodes);
 }

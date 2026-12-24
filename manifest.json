@@ -2,7 +2,7 @@
 	"id": "cross-links",
 	"name": "Cross-Links LaTeX",
 	"version": "1.0.0",
-	"minAppVersion": "1.0.0",
+	"minAppVersion": "1.4.0",
 	"description": "LaTeX-like theorem and equation referencing system for Obsidian.",
 	"author": "Praxis",
 	"authorUrl": "https://github.com/SpaciousTech",

@@ -1,7 +1,7 @@
 //! Note: These are "serialization" types for metadata, which contain
 // the absolute minimum information needed to save and load data.
 
-import { Link } from "index/expression/literal";
+import { Link } from "index/expression/link";
 import { Pos } from "obsidian";
 import { MinimalTheoremCalloutSettings, TheoremCalloutSettings } from "settings/settings";
 

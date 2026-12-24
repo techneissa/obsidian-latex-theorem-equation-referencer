@@ -1,15 +1,15 @@
-import { App, Component, PluginSettingTab, Setting } from "obsidian";
+import { App, Component, Modal, PluginSettingTab, Setting } from "obsidian";
 
 import CrossLinksPlugin, { VAULT_ROOT } from "../main";
 import { DEFAULT_EXTRA_SETTINGS, DEFAULT_SETTINGS, MathContextSettings, ExtraSettings } from "./settings";
 import { ExtraSettingsHelper, MathContextSettingsHelper } from "./helper";
 import { ExcludedFileManageModal, LocalContextSettingsSuggestModal } from "settings/modals";
-// import { PROJECT_DESCRIPTION } from "project";
 
 
 export class MathSettingTab extends PluginSettingTab {
     component: Component;
-    private originalSettings: { settings: Record<string, Partial<MathContextSettings>>, extraSettings: ExtraSettings } | null = null;
+    /** The settings when this tab was opened, for finding out whether they have been changed. */
+    private originalSettings: string | null = null;
 
     constructor(app: App, public plugin: CrossLinksPlugin) {
         super(app, plugin);
@@ -19,30 +19,32 @@ export class MathSettingTab extends PluginSettingTab {
     addRestoreDefaultsButton() {
         new Setting(this.containerEl)
             .addButton((btn) => {
-                btn.setButtonText("Restore defaults");
-                btn.onClick(async () => {
-                    if (!this.plugin.settings[VAULT_ROOT]) {
-                        this.plugin.settings[VAULT_ROOT] = {};
-                    }
-                    Object.assign(this.plugin.settings[VAULT_ROOT], DEFAULT_SETTINGS);
-                    Object.assign(this.plugin.extraSettings, DEFAULT_EXTRA_SETTINGS);
-                    this.display();
-                })
+                btn.setButtonText("Restore defaults").onClick(() => {
+                    new RestoreDefaultsModal(this.app, () => {
+                        const { profiles, ...defaults } = structuredClone(DEFAULT_EXTRA_SETTINGS);
+                        this.plugin.settings[VAULT_ROOT] = structuredClone(DEFAULT_SETTINGS);
+                        Object.assign(this.plugin.extraSettings, defaults);
+                        // Keep the profiles made by the user
+                        this.plugin.extraSettings.profiles = { ...profiles, ...this.plugin.extraSettings.profiles };
+                        this.plugin.requestSaveSettings();
+                        this.display();
+                    }).open();
+                });
             });
     }
 
     display() {
         const { containerEl } = this;
         containerEl.empty();
+        // Recreate the component so repeated display() (e.g. Restore defaults)
+        // does not accumulate SettingsHelper children.
+        this.component.unload();
+        this.component = new Component();
         this.component.load();
         
-        // Store original settings for change detection
-        this.originalSettings = {
-            settings: JSON.parse(JSON.stringify(this.plugin.settings)),
-            extraSettings: JSON.parse(JSON.stringify(this.plugin.extraSettings))
-        };
+        this.originalSettings ??= this.serializeSettings();
 
-        containerEl.createEl("h4", { text: "Global" });
+        new Setting(containerEl).setName("Global").setHeading();
 
         const root = this.app.vault.getRoot();
         const globalHelper = new MathContextSettingsHelper(
@@ -64,7 +66,7 @@ export class MathSettingTab extends PluginSettingTab {
         );
         this.component.addChild(extraHelper);
 
-        const heading = extraHelper.addHeading('Equations - general');
+        const heading = extraHelper.addHeading('Equations: General');
         const numberingHeading = this.containerEl.querySelector<HTMLElement>('.equation-heading')!;
         this.containerEl.insertBefore(
             heading.settingEl,
@@ -108,26 +110,11 @@ export class MathSettingTab extends PluginSettingTab {
             extraHelper.settingRefs.searchMethod.settingEl,
         );
 
-        // const projectHeading = containerEl.createEl("h3", { text: "Projects (experimental)" });
-        // const projectDesc = containerEl.createDiv({
-        //     text: PROJECT_DESCRIPTION,
-        //     cls: ["setting-item-description", "math-booster-setting-item-description"]
-        // });
-
-        // this.containerEl.insertBefore(
-        //     projectHeading,
-        //     extraHelper.settingRefs.projectInfix.settingEl
-        // );
-        // this.containerEl.insertAfter(
-        //     projectDesc,
-        //     projectHeading,
-        // );
-
         this.addRestoreDefaultsButton();
 
-        containerEl.createEl("h4", { text: "Local" });
+        new Setting(containerEl).setName("Local").setHeading();
         new Setting(containerEl).setName("Local settings")
-            .setDesc("You can set up local (i.e. file-specific or folder-specific) settings, which have more precedence than the global settings. Local settings can be configured in various ways; here in the plugin settings, right-clicking in the file explorer, the \"Open local settings for the current file\" command, and the \"Open local settings for the current file\" button in the theorem callout settings pop-ups.")
+            .setDesc("Settings for a single note or folder, which take precedence over the global ones. You can also open them by right-clicking a note or a folder.")
             .addButton((btn) => {
                 btn.setButtonText("Search files & folders")
                     .onClick(() => {
@@ -146,57 +133,36 @@ export class MathSettingTab extends PluginSettingTab {
             });
     }
 
-    async hide() {
+    hide() {
         super.hide();
-        await this.plugin.saveSettings();
-        
-        // Check if any settings have changed at all
-        if (this.originalSettings && this.hasSettingsChanged()) {
-            // Check if settings that require re-indexing have changed
-            if (this.hasReindexingSettingsChanged()) {
-                this.plugin.indexManager.trigger('global-settings-updated');
-            } else {
-                // Only trigger UI updates for non-reindexing changes
-                this.plugin.updateLinkAutocomplete();
-                this.plugin.forceRerender();
-            }
-        }
-        
+        if (this.originalSettings !== null && this.originalSettings !== this.serializeSettings()) this.plugin.applySettings();
+        this.originalSettings = null;
         this.component.unload();
     }
-    
-    /**
-     * Check if any settings have changed at all
-     */
-    private hasSettingsChanged(): boolean {
-        if (!this.originalSettings) return false;
-        
-        // Check if any settings have changed
-        const settingsChanged = JSON.stringify(this.originalSettings.settings) !== JSON.stringify(this.plugin.settings);
-        const extraSettingsChanged = JSON.stringify(this.originalSettings.extraSettings) !== JSON.stringify(this.plugin.extraSettings);
-        
-        return settingsChanged || extraSettingsChanged;
+
+    private serializeSettings(): string {
+        return JSON.stringify([this.plugin.settings, this.plugin.extraSettings]);
     }
-    
-    /**
-     * Check if any settings that require full re-indexing have changed
-     */
-    private hasReindexingSettingsChanged(): boolean {
-        if (!this.originalSettings) return false;
-        
-        // Settings that require re-indexing (affect parsing)
-        const reindexingKeys: (keyof ExtraSettings)[] = [
-            'excludeExampleCallout',
-            'importerNumThreads', 
-            'importerUtilization'
-        ];
-        
-        for (const key of reindexingKeys) {
-            if (this.originalSettings.extraSettings[key] !== this.plugin.extraSettings[key]) {
-                return true;
-            }
-        }
-        
-        return false;
+}
+
+
+class RestoreDefaultsModal extends Modal {
+    constructor(app: App, public onConfirm: () => void) {
+        super(app);
+    }
+
+    onOpen() {
+        this.titleEl.setText("Restore Defaults");
+        this.contentEl.createEl("p", { text: "All global settings will be reset. Your profiles and local settings will be kept." });
+        new Setting(this.contentEl)
+            .addButton((btn) => btn.setButtonText("Restore").setWarning().onClick(() => {
+                this.close();
+                this.onConfirm();
+            }))
+            .addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()));
+    }
+
+    onClose() {
+        this.contentEl.empty();
     }
 }

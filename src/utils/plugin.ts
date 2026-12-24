@@ -1,9 +1,10 @@
 import CrossLinksPlugin from "main";
-import { CachedMetadata, Editor, MarkdownFileInfo, MarkdownView, Notice, TAbstractFile, TFile } from "obsidian";
+import { Editor, MarkdownFileInfo, MarkdownView, Notice, TAbstractFile, TFile } from "obsidian";
 import { DEFAULT_SETTINGS, MathContextSettings, MinimalTheoremCalloutSettings, ResolvedMathSettings, TheoremCalloutSettings } from "settings/settings";
-import { generateBlockID, getAncestors, getFile } from "./obsidian";
-import { EquationBlock, MarkdownBlock, MarkdownPage, TheoremCalloutBlock } from "index/typings/markdown";
-import { getIO } from "file-io";
+import { getAncestors, getFile } from "./obsidian";
+import { EquationBlock, TheoremCalloutBlock } from "index/typings/markdown";
+import { editNote } from "file-io";
+import { generateTheoremCalloutFirstLine, legacyCalloutEdits, staticTagEdits } from "./edits";
 import { splitIntoLines } from "./general";
 import { THEOREM_LIKE_ENV_IDs, THEOREM_LIKE_ENV_PREFIXES } from "env";
 
@@ -31,41 +32,21 @@ export function getProfile(plugin: CrossLinksPlugin, file: TFile) {
     return profile;
 }
 
-export function getProfileByID(plugin: CrossLinksPlugin, profileID: string) {
-    const profile = plugin.extraSettings.profiles[profileID];
-    return profile;
-}
-
-export function staticifyEqNumber(plugin: CrossLinksPlugin, file: TFile) {
-    const page = plugin.indexManager.index.load(file.path);
-    if (!MarkdownPage.isMarkdownPage(page)) {
-        new Notice(`Failed to fetch the metadata of file ${file.path}.`);
+export async function staticifyEqNumber(plugin: CrossLinksPlugin, file: TFile) {
+    const page = plugin.indexManager.index.getMarkdownPage(file.path);
+    if (!page) {
+        new Notice(`${plugin.manifest.name}: This note has not been indexed yet. Try again in a moment.`);
         return;
     }
-    const io = getIO(plugin, file);
-    for (const block of page.$blocks.values()) {
-        if (block instanceof EquationBlock && block.$printName !== null) {
-            io.setRange(
-                block.$pos,
-                `$$\n${block.$mathText} \\tag{${block.$printName.slice(1, -1)}}\n$$`
-            );
-        }
-    }
-}
-
-export async function insertBlockIdIfNotExist(plugin: CrossLinksPlugin, targetFile: TFile, cache: CachedMetadata, block: MarkdownBlock, length: number = 6): Promise<{ id: string, lineAdded: number } | undefined> {
-    // Make sure the section cache is fresh enough!
-    if (!(cache?.sections)) return;
-
-    if (block.$blockId) return { id: block.$blockId, lineAdded: 0 };
-
-    // The section has no block ID, so let's create a new one
-    const id = generateBlockID(cache, length);
-    // and insert it
-    const io = getIO(plugin, targetFile);
-    await io.insertLine(block.$position.end + 1, "^" + id);
-    await io.insertLine(block.$position.end + 1, "")
-    return { id, lineAdded: 2 };
+    const equations = page.$sections.flatMap((section) => section.$blocks).filter(EquationBlock.isEquationBlock);
+    let count = 0, missed = 0;
+    await editNote(plugin, file, (note) => {
+        const result = staticTagEdits(note, equations);
+        count = result.edits.length;
+        missed = result.missed;
+        return result.edits;
+    });
+    new Notice(`Converted ${count} equation number${count === 1 ? '' : 's'}.` + (missed ? ` ${missed} could not be found; run the command again in a moment.` : ''));
 }
 
 export function increaseQuoteLevel(content: string): string {
@@ -78,84 +59,42 @@ export function increaseQuoteLevel(content: string): string {
  * Correctly insert a display math even inside callouts or quotes.
  */
 export function insertDisplayMath(editor: Editor) {
-    const cursorPos = editor.getCursor();
-    const line = editor.getLine(cursorPos.line).trimStart();
-    const nonQuoteMatch = line.match(/[^>\s]/);
+    const from = editor.getCursor('from');
+    const quote = editor.getLine(from.line).slice(0, from.ch).match(/^\s*(?:>\s*)*/)?.[0] ?? '';
+    const prefix = '> '.repeat(quote.split('>').length - 1);
+    const hasTextBefore = from.ch > quote.length;
 
-    const head = nonQuoteMatch?.index ?? line.length;
-    const quoteLevel = line.slice(0, head).match(/>\s*/g)?.length ?? 0;
-    let insert = "$$\n" + "> ".repeat(quoteLevel) + "\n" + "> ".repeat(quoteLevel) + "$$";
+    const content = editor.getSelection().trim().split('\n').join('\n' + prefix);
+    editor.replaceSelection(`${hasTextBefore ? '\n' + prefix : ''}$$\n${prefix}${content}\n${prefix}$$`);
 
-    editor.replaceRange(insert, cursorPos);
-    cursorPos.line += 1;
-    cursorPos.ch = quoteLevel * 2;
-    editor.setCursor(cursorPos);
+    const line = from.line + (hasTextBefore ? 2 : 1);
+    editor.setCursor({ line, ch: editor.getLine(line).length });
 }
 
-export async function rewriteTheoremCalloutFromV1ToV2(plugin: CrossLinksPlugin, file: TFile) {
-    const { app, indexManager } = plugin;
-
-    const page = await indexManager.reload(file);
-    await app.vault.process(file, (data) => convertTheoremCalloutFromV1ToV2(data, page));
-}
-
-
-export const convertTheoremCalloutFromV1ToV2 = (data: string, page: MarkdownPage) => {
-    const lines = data.split('\n');
-    const newLines = [...lines];
-    let lineAdded = 0;
-
-    for (const section of page.$sections) {
-        for (const block of section.$blocks) {
-            if (!TheoremCalloutBlock.isTheoremCalloutBlock(block)) continue;
-            if (!block.$v1) continue
-
-            const newHeadLines = [generateTheoremCalloutFirstLine({
-                type: block.$settings.type,
-                number: block.$settings.number,
-                title: block.$settings.title
-            })];
-            const legacySettings = block.$settings as any;
-            if (legacySettings.label) newHeadLines.push(`> %% label: ${legacySettings.label} %%`);
-            if (legacySettings.setAsNoteMathLink) newHeadLines.push(`> %% main %%`);
-
-            newLines.splice(block.$position.start + lineAdded, 1, ...newHeadLines);
-
-            lineAdded += newHeadLines.length - 1;
-        }
-    }
-
-    return newLines.join('\n');
-}
-
-export function generateTheoremCalloutFirstLine(config: TheoremCalloutSettings): string {
-    const metadata = config.number === 'auto' ? '' : config.number === '' ? '|*' : `|${config.number}`;
-    let firstLine = `> [!${config.type}${metadata}]${config.fold ?? ''}${config.title ? ' ' + config.title : ''}`
-    if (config.label) firstLine += `\n> %% label: ${config.label} %%`;
-    return firstLine;
+/** @returns whether the note had any callout in the old format */
+export async function rewriteTheoremCalloutFromV1ToV2(plugin: CrossLinksPlugin, file: TFile): Promise<boolean> {
+    const page = plugin.indexManager.index.getMarkdownPage(file.path);
+    const blocks = page?.$sections.flatMap((section) => section.$blocks).filter(TheoremCalloutBlock.isTheoremCalloutBlock).filter((block) => block.$v1) ?? [];
+    if (!blocks.length) return false;
+    await editNote(plugin, file, (note) => legacyCalloutEdits(note, blocks));
+    return true;
 }
 
 export function insertTheoremCallout(editor: Editor, config: TheoremCalloutSettings): void {
-    const selection = editor.getSelection();
-    const cursorPos = editor.getCursor();
-
+    const from = editor.getCursor('from');
+    const hasTextBefore = editor.getLine(from.line).slice(0, from.ch).trim() !== '';
     const firstLine = generateTheoremCalloutFirstLine(config);
+    const content = increaseQuoteLevel(editor.getSelection());
 
-    if (selection) {
-        const nLines = splitIntoLines(selection).length;
-        editor.replaceSelection(firstLine + '\n' + increaseQuoteLevel(selection));
-        cursorPos.line += nLines;
-    } else {
-        editor.replaceRange(firstLine + '\n> ', cursorPos)
-        cursorPos.line += 1;
-    }
+    // A callout has to start on its own line
+    editor.replaceSelection((hasTextBefore ? '\n\n' : '') + firstLine + '\n' + content);
 
-    if (config.label) cursorPos.line += 1;
-    cursorPos.ch = 2;
-    editor.setCursor(cursorPos);
+    const line = from.line + (hasTextBefore ? 2 : 0) + splitIntoLines(firstLine + '\n' + content).length - 1;
+    editor.setCursor({ line, ch: editor.getLine(line).length });
 }
 
 export function isTheoremCallout(plugin: CrossLinksPlugin, type: string) {
+    type = type.trim().toLowerCase();
     if (plugin.extraSettings.excludeExampleCallout && type === 'example') return false;
     return (THEOREM_LIKE_ENV_IDs as unknown as string[]).includes(type) || (THEOREM_LIKE_ENV_PREFIXES as unknown as string[]).includes(type) || type === 'math'
 }
