@@ -1,12 +1,12 @@
 import { DataviewQuerySearchCore, QueryType, SearchRange, WholeVaultTheoremEquationSearchCore } from 'search/core';
 
 import CrossLinksPlugin from "main";
-import { App, EditorSuggestContext, MarkdownView, Setting, SuggestModal, TextAreaComponent } from "obsidian";
+import { EditorSuggestContext, MarkdownView, Setting, SuggestModal, TextAreaComponent } from "obsidian";
 import { MathSearchCore, SuggestParent } from "./core";
 import { MathBlock } from "index/typings/markdown";
+import { isEditingView } from "utils/editor";
 
 export class MathSearchModal extends SuggestModal<MathBlock> implements SuggestParent {
-    app: App;
     core: MathSearchCore;
     queryType: QueryType;
     range: SearchRange;
@@ -15,10 +15,9 @@ export class MathSearchModal extends SuggestModal<MathBlock> implements SuggestP
 
     constructor(public plugin: CrossLinksPlugin) {
         super(plugin.app);
-        this.app = plugin.app;
         this.core = new WholeVaultTheoremEquationSearchCore(this);
         this.core.setScope();
-        this.setPlaceholder('Type here...');
+        this.setPlaceholder('Search theorems and equations...');
 
         this.queryType = this.plugin.extraSettings.searchModalQueryType;
         this.range = this.plugin.extraSettings.searchModalRange;
@@ -123,7 +122,7 @@ export class MathSearchModal extends SuggestModal<MathBlock> implements SuggestP
 
     getContext(): Omit<EditorSuggestContext, 'query'> | null {
         const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-        if (!view?.file) return null;
+        if (!view?.file || !isEditingView(view)) return null;
 
         const start = view.editor.getCursor('from');
         const end = view.editor.getCursor('to');
@@ -131,10 +130,8 @@ export class MathSearchModal extends SuggestModal<MathBlock> implements SuggestP
         return { file: view.file, editor: view.editor, start, end }
     }
 
-    getSelectedItem(): MathBlock {
-        const item = this.chooser.values![this.chooser.selectedItem];
-        if (!item) throw new Error('No item selected');
-        return item;
+    getSelectedItem(): MathBlock | null {
+        return this.chooser.values?.[this.chooser.selectedItem] ?? null;
     }
 
     getSuggestions(query: string) {
@@ -146,6 +143,6 @@ export class MathSearchModal extends SuggestModal<MathBlock> implements SuggestP
     }
 
     onChooseSuggestion(item: MathBlock, evt: MouseEvent | KeyboardEvent) {
-        this.core.selectSuggestion(item, evt);
+        this.core.selectSuggestion(item);
     }
 }

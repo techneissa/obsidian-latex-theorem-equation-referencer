@@ -2,131 +2,91 @@
  * Display equation numbers in Live Preview.
  */
 
-import { EditorState, StateEffect } from '@codemirror/state';
+import { StateEffect } from '@codemirror/state';
 import { PluginValue, ViewPlugin, EditorView, ViewUpdate } from '@codemirror/view';
-import { EquationBlock, MarkdownBlock, MarkdownPage } from 'index/typings/markdown';
 import CrossLinksPlugin from 'main';
-import { MarkdownView, TFile, editorInfoField, finishRenderMath } from 'obsidian';
+import { MarkdownView, editorInfoField, loadMathJax } from 'obsidian';
 import { resolveSettings } from 'utils/plugin';
-import { replaceMathTag } from './common';
-import { DEFAULT_SETTINGS, MathContextSettings } from 'settings/settings';
+import { DISPLAY_MATH, findEquation, replaceMathTag } from './common';
 
 
-/** Stable effect so ViewPlugins still recognize index-driven updates after extension rebuilds. */
-export const forceEquationNumberUpdateEffect = StateEffect.define<null>();
+/** Tells an editor that the numbers might have changed. */
+export const indexUpdateEffect = StateEffect.define<null>();
 
-/** Register once — updateEditorExtensions() rebuilds CM extensions and must not stack listeners. */
-export function registerEquationNumberIndexListener(plugin: CrossLinksPlugin) {
-    const { app } = plugin;
-
-    plugin.registerEvent(plugin.indexManager.on('index-updated', (file) => {
-        app.workspace.iterateAllLeaves((leaf) => {
-            if (
-                leaf.view instanceof MarkdownView
-                && leaf.view.file?.path === file.path
-                && leaf.view.getMode() === 'source'
-            ) {
-                leaf.view.editor.cm?.dispatch({ effects: forceEquationNumberUpdateEffect.of(null) });
+/** Register this only once, unlike the editor extensions, which can be created multiple times. */
+export function registerIndexListenerForEditors(plugin: CrossLinksPlugin) {
+    const notify = (path?: string) => {
+        plugin.app.workspace.iterateAllLeaves(({ view }) => {
+            if (view instanceof MarkdownView && view.getMode() === 'source' && (path === undefined || view.file?.path === path)) {
+                view.editor.cm?.dispatch({ effects: indexUpdateEffect.of(null) });
             }
         });
-    }));
+    };
+    plugin.registerEvent(plugin.indexManager.on('index-updated', (file) => notify(file.path)));
+    plugin.registerEvent(plugin.indexManager.on('index-initialized', () => notify()));
 }
 
 export function createEquationNumberPlugin(plugin: CrossLinksPlugin) {
-    const { indexManager: { index } } = plugin;
-
     return ViewPlugin.fromClass(class implements PluginValue {
-        file: TFile | null;
-        page: MarkdownPage | null;
-        settings: Required<MathContextSettings>;
-        private destroyed = false;
+        private timer: number | null = null;
+        private isDestroyed = false;
 
-        constructor(view: EditorView) {
-            this.file = view.state.field(editorInfoField).file;
-            this.page = null;
-            this.settings = DEFAULT_SETTINGS;
-
-            if (this.file) {
-                this.settings = resolveSettings(undefined, plugin, this.file);
-                const page = index.load(this.file.path);
-                if (MarkdownPage.isMarkdownPage(page)) {
-                    this.page = page;
-                    this.updateEquationNumber(view, this.page);
-                }
-            }
-        }
-
-        updateFile(state: EditorState) {
-            this.file = state.field(editorInfoField).file;
-            if (this.file) this.settings = resolveSettings(undefined, plugin, this.file);
-        }
-
-        async updatePage(file: TFile): Promise<MarkdownPage> {
-            const page = index.load(file.path);
-            if (MarkdownPage.isMarkdownPage(page)) this.page = page;
-            if (!this.page) {
-                this.page = await plugin.indexManager.reload(file);
-            }
-            return this.page;
+        constructor(public view: EditorView) {
+            loadMathJax().then(() => this.schedule());
         }
 
         update(update: ViewUpdate) {
-            if (this.destroyed) return;
-            if (!this.file) this.updateFile(update.state);
-            if (!this.file) return;
-
-            if (update.transactions.some(tr => tr.effects.some(effect => effect.is(forceEquationNumberUpdateEffect)))) {
-                // index updated
-                this.settings = resolveSettings(undefined, plugin, this.file);
-                this.updatePage(this.file).then((updatedPage) => {
-                    if (!this.destroyed) this.updateEquationNumber(update.view, updatedPage);
-                })
-            } else if (update.geometryChanged) {
-                if (this.page) this.updateEquationNumber(update.view, this.page);
-                else this.updatePage(this.file).then((updatedPage) => {
-                    if (!this.destroyed) this.updateEquationNumber(update.view, updatedPage);
-                });
-            }
+            if (
+                update.docChanged || update.viewportChanged || update.geometryChanged || update.selectionSet
+                || update.transactions.some((tr) => tr.effects.some((effect) => effect.is(indexUpdateEffect)))
+            ) this.schedule();
         }
 
-        async updateEquationNumber(view: EditorView, page: MarkdownPage) {
-            if (this.destroyed) return;
-            const mjxContainerElements = view.contentDOM.querySelectorAll<HTMLElement>(':scope > .cm-embed-block.math > mjx-container.MathJax[display="true"]');
+        /** Obsidian renders math right after the editor is updated, so wait for that. */
+        schedule() {
+            if (this.timer !== null || this.isDestroyed) return;
+            this.timer = window.setTimeout(() => {
+                this.timer = null;
+                this.updateEquationNumbers();
+            });
+        }
 
-            for (const mjxContainerEl of mjxContainerElements) {
+        updateEquationNumbers() {
+            const { view } = this;
+            const mathEls = view.contentDOM.querySelectorAll<HTMLElement>(`:scope > .cm-embed-block.math > ${DISPLAY_MATH}`);
+            if (!mathEls.length) return;
 
+            const file = view.state.field(editorInfoField).file;
+            const page = file && plugin.indexManager.index.getMarkdownPage(file.path);
+            if (!page) return; // not indexed yet, or not a note (e.g. canvas)
+
+            const { doc } = view.state;
+            const getLines = (start: number, end: number) => // 0-based
+                doc.sliceString(doc.line(start + 1).from, doc.line(Math.min(end + 1, doc.lines)).to);
+            const settings = resolveSettings(undefined, plugin, file);
+
+            let isChanged = false;
+            for (const mathEl of mathEls) {
                 // skip if the equation is being edited to avoid the delay of preview
-                const mightBeClosingDollars = mjxContainerEl.parentElement?.previousElementSibling?.lastElementChild;
-                const isBeingEdited = mightBeClosingDollars?.matches('span.cm-formatting-math-end');
-                if (isBeingEdited) continue;
+                const mightBeClosingDollars = mathEl.parentElement?.previousElementSibling?.lastElementChild;
+                if (mightBeClosingDollars?.matches('span.cm-formatting-math-end')) continue;
 
-                const pos = view.posAtDOM(mjxContainerEl);
-                let block: MarkdownBlock | undefined;
+                let line: number;
                 try {
-                    const line = view.state.doc.lineAt(pos).number - 1; // sometimes throws an error for reasons that I don't understand
-                    block = page.getBlockByLineNumber(line);
-                } catch (err) {
-                    block = page.getBlockByOffset(pos);
+                    line = doc.lineAt(view.posAtDOM(mathEl)).number - 1;
+                } catch {
+                    continue; // the element is about to be removed from the editor
                 }
-                if (!(block instanceof EquationBlock)) continue;
-
-                // only update if necessary
-                if (mjxContainerEl.getAttribute('data-equation-print-name') !== block.$printName) {
-                    replaceMathTag(mjxContainerEl, block, this.settings);
-                }
-                if (block.$printName !== null) mjxContainerEl.setAttribute('data-equation-print-name', block.$printName);
-                else mjxContainerEl.removeAttribute('data-equation-print-name');
+                const equation = findEquation(page, line, getLines);
+                if (equation && replaceMathTag(mathEl, equation, settings)) isChanged = true;
             }
-            // DON'T FOREGET THIS CALL!!
-            // https://github.com/RyotaUshio/obsidian-latex-theorem-equation-referencer/issues/203
-            // https://github.com/RyotaUshio/obsidian-latex-theorem-equation-referencer/issues/200
-            finishRenderMath();
+            // A number can change the height of the equation
+            if (isChanged) view.requestMeasure();
         }
 
         destroy() {
-            this.destroyed = true;
-            // I don't know if this is really necessary, but just in case...
-            finishRenderMath();
+            this.isDestroyed = true;
+            if (this.timer !== null) window.clearTimeout(this.timer);
         }
     });
 }

@@ -1,58 +1,36 @@
-import { Component, MarkdownRenderer, renderMath } from "obsidian";
+import { App, Component, MarkdownRenderer, finishRenderMath, renderMath } from "obsidian";
 
+/** Render math, or show its source if MathJax can't render it (e.g. because it is not loaded yet). */
+export function tryRenderMath(source: string, display: boolean): HTMLElement {
+    try {
+        const el = renderMath(source, display);
+        // Loads the styles for the characters used above. Obsidian combines the calls made in a short period.
+        finishRenderMath();
+        return el;
+    } catch {
+        return createSpan({ text: source });
+    }
+}
+
+/** Obsidian's renderMath can't handle a text with math in it, such as "$\\sqrt{x}$ is a square root". */
 export function renderTextWithMath(source: string): (HTMLElement | string)[] {
-    // Obsidian API's renderMath only can render math itself, but not a text with math in it.
-    // e.g., it can handle "\\sqrt{x}", but cannot "$\\sqrt{x}$ is a square root"
-
     const elements: (HTMLElement | string)[] = [];
-
-    const mathPattern = /\$(.*?[^\s])\$/g;
-    let result;
-    let textFrom = 0;
-    let textTo = 0;
-    while ((result = mathPattern.exec(source)) !== null) {
-        const mathString = result[1];
-        if (!mathString) continue;
-        textTo = result.index;
-        if (textTo > textFrom) {
-            elements.push(source.slice(textFrom, textTo));
-        }
-        textFrom = mathPattern.lastIndex;
-
-        const mathJaxEl = renderMath(mathString, false);
+    let position = 0;
+    for (const match of source.matchAll(/(?<!\\)\$(.*?[^\s\\])\$/g)) {
+        if (match.index > position) elements.push(source.slice(position, match.index));
+        position = match.index + match[0].length;
 
         const mathSpan = createSpan({ cls: ["math", "math-inline", "is-loaded"] });
-        mathSpan.replaceChildren(mathJaxEl);
+        mathSpan.replaceChildren(tryRenderMath(match[1]!, false));
         elements.push(mathSpan);
     }
-
-    if (textFrom < source.length) {
-        elements.push(source.slice(textFrom));
-    }
-
+    if (position < source.length) elements.push(source.slice(position));
     return elements;
 }
 
-/**
- * Easy-to-use version of MarkdownRenderer.renderMarkdown.
- * @param markdown 
- * @param sourcePath 
- * @param component - Typically you can just pass the plugin instance. 
- * @returns 
- */
-export async function renderMarkdown(markdown: string, sourcePath: string, component: Component): Promise<NodeList | undefined> {
-    const el = createSpan();
-    // Component subclasses used here (Plugin / MarkdownRenderChild) always have `app`
-    const app = (component as Component & { app?: import("obsidian").App }).app;
-    if (app && typeof MarkdownRenderer.render === "function") {
-        await MarkdownRenderer.render(app, markdown, el, sourcePath, component);
-    } else {
-        // Fallback for older Obsidian builds
-        await MarkdownRenderer.renderMarkdown(markdown, el, sourcePath, component);
-    }
-    for (const child of el.children) {
-        if (child.tagName == "P") {
-            return child.childNodes;
-        }
-    }
+/** Render markdown consisting of a single paragraph, and return the content of the paragraph. */
+export async function renderInlineMarkdown(app: App, markdown: string, sourcePath: string, component: Component): Promise<ChildNode[]> {
+    const el = createDiv();
+    await MarkdownRenderer.render(app, markdown, el, sourcePath, component);
+    return Array.from((el.querySelector(":scope > p") ?? el).childNodes);
 }

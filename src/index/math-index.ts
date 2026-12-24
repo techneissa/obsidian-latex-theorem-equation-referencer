@@ -2,8 +2,8 @@ import { MetadataCache, TFile, Vault } from 'obsidian';
 
 import { InvertedIndex } from './storage/inverted';
 import { Indexable, LINKBEARING_TYPE, Linkable } from './typings/indexable';
-import { Link } from 'index/expression/literal';
-import { EquationBlock, MarkdownPage, TheoremCalloutBlock } from './typings/markdown';
+import { Link } from 'index/expression/link';
+import { EquationBlock, MarkdownPage, MathBlock, TheoremCalloutBlock } from './typings/markdown';
 
 import CrossLinksPlugin from 'main';
 import { CONVERTER, formatTitle, formatTitleWithoutSubtitle, getEqNumberPrefix } from 'utils/format';
@@ -27,34 +27,19 @@ export class MathIndex {
     // Indices for the various accepted query types. These will probably be moved to a different type later.
     /** Global map of object type -> list of all objects of that type. */
     private types: InvertedIndex<string>;
-    // /** Tracks exact tag occurence in objects. */
-    // private etags: InvertedIndex<string>;
-    // /** Tracks tag occurence in objects. */
-    // private tags: InvertedIndex<string>;
     /** Maps link strings to the object IDs that link to those links. */
     private links: InvertedIndex<string>;
-    /** Tracks the existence of fields (indexed by normalized key name). */
-    // private fields: Map<string, FieldIndex>; // irrelevant because we are not going to search/query
-    /**
-     * Quick searches for objects in folders. This index only tracks top-level objects - it is expanded recursively to
-     * find child objects.
-     */
-    // private folder: FolderIndex; // irrelevant because we are not going to search/query
+    /** Maps a note's path to the displayed texts of the links to it. See updateLinkTexts(). */
+    private linkTexts: Map<string, string> = new Map();
 
-    public constructor(public plugin: CrossLinksPlugin, public vault: Vault, public metadataCache: MetadataCache,
-        // public settings: Settings // irrelevant because we are not going to search/query
-    ) {
+    public constructor(public plugin: CrossLinksPlugin, public vault: Vault, public metadataCache: MetadataCache) {
         this.revision = 0;
         this.ids = new Set();
         this.objects = new Map();
         this.children = new Map();
 
         this.types = new InvertedIndex();
-        // this.etags = new InvertedIndex();
-        // this.tags = new InvertedIndex();
         this.links = new InvertedIndex();
-        // this.fields = new Map();
-        // this.folder = new FolderIndex(vault);
     }
 
     /** Update the revision of the datastore due to an external update. */
@@ -127,6 +112,7 @@ export class MathIndex {
 
     /** Delete an object by ID from the index, recursively deleting any child objects as well. */
     public delete(id: string): boolean {
+        this.linkTexts.delete(id);
         if (this._deleteRecursive(id)) {
             this.revision++;
             return true;
@@ -162,68 +148,13 @@ export class MathIndex {
     /** Add the given indexable to the appropriate indices. */
     private _index(object: Indexable) {
         this.types.set(object.$id, object.$types);
-
-        // // Exact and derived tags.
-        // if (object.$types.contains(TAGGABLE_TYPE) && iterableExists(object, "$tags")) {
-        //     const tags = object.$tags as Set<string>;
-
-        //     this.etags.set(object.$id, tags);
-        //     this.tags.set(object.$id, extractSubtags(tags));
-        // }
-
-        // Exact and derived links.
-        if (object.$types.contains(LINKBEARING_TYPE) && iterableExists(object, "$links")) {
-            this.links.set(
-                object.$id,
-                (object.$links as Link[]).map((link) => link.obsidianLink())
-            );
-        }
-
-        // // All fields on an object.
-        // if (object.$types.contains(FIELDBEARING_TYPE) && "fields" in object) {
-        //     for (const field of object.fields as Iterable<Field>) {
-        //         // Skip any index fields.
-        //         if (INDEX_FIELDS.has(field.key)) continue;
-
-        //         const norm = field.key.toLowerCase();
-        //         if (!this.fields.has(norm)) this.fields.set(norm, new FieldIndex(false));
-
-        //         this.fields.get(norm)!.add(object.$id, field.value);
-        //     }
-        // }
+        this.links.set(object.$id, getLinkKeys(object));
     }
 
     /** Remove the given indexable from all indices. */
     private _unindex(object: Indexable) {
         this.types.delete(object.$id, object.$types);
-
-        // if (object.$types.contains(TAGGABLE_TYPE) && iterableExists(object, "$tags")) {
-        //     const tags = object.$tags as Set<string>;
-
-        //     this.etags.delete(object.$id, tags);
-        //     this.tags.delete(object.$id, extractSubtags(tags));
-        // }
-
-        if (object.$types.contains(LINKBEARING_TYPE) && iterableExists(object, "$links")) {
-            // Assume links are normalized when deleting them. Could be broken but I hope not. We can always use a 2-way index to
-            // fix this if we encounter non-normalized links.
-            this.links.delete(
-                object.$id,
-                (object.$links as Link[]).map((link) => link.obsidianLink())
-            );
-        }
-
-        // if (object.$types.contains(FIELDBEARING_TYPE) && "fields" in object) {
-        //     for (const field of object.fields as Iterable<Field>) {
-        //         // Skip any index fields.
-        //         if (INDEX_FIELDS.has(field.key)) continue;
-
-        //         const norm = field.key.toLowerCase();
-        //         if (!this.fields.has(norm)) continue;
-
-        //         this.fields.get(norm)!.delete(object.$id, field.value);
-        //     }
-        // }
+        this.links.delete(object.$id, getLinkKeys(object));
     }
 
     /** Completely clear the datastore of all values. */
@@ -233,18 +164,15 @@ export class MathIndex {
         this.children.clear();
 
         this.types.clear();
-        // this.tags.clear();
-        // this.etags.clear();
         this.links.clear();
-        // this.fields.clear();
+        this.linkTexts.clear();
 
         this.revision++;
     }
 
     /** Get all the backlinks to the given linkable. */
     public getBacklinks(object: Linkable) {
-        const normalizedLink = object.$link.obsidianLink();
-        return this.links.get(normalizedLink);
+        return this.links.get(getLinkKey(object.$link));
     }
 
     /** Check if the given linkable object has any backlinks. */
@@ -252,85 +180,93 @@ export class MathIndex {
         return this.getBacklinks(object).size > 0;
     }
 
+    /** Get the paths of all the notes that have a link to the given path. */
+    public getPathsLinkingTo(path: string): string[] {
+        return [...this.types.get("page")].filter((id) => this.getMarkdownPage(id)?.$links.some((link) => link.path === path));
+    }
+
     /**
      * Update $printName and $refName of theorems and equations.
      * Additionally, set $main of a theorem callout to true if it is the only one in the file, if configured as such.
-     * Fiinally, set $refName of the page to the refName of the main theorem, if it exists.
-     * 
-     * Warning: This function doesn't trigger MathLinks.update(), so you have to call it by yourself!
+     * Finally, set $refName of the page to the refName of the main theorem, if it exists.
+     *
+     * This doesn't inform anyone about the change; that is up to MathIndexManager.
+     *
+     * @returns true if any link to this note might have to be displayed differently
      */
-    public updateNames(file: TFile) {
+    public updateNames(file: TFile): boolean {
+        const page = this.getMarkdownPage(file.path);
+        if (!page) return false;
+
         const settings = resolveSettings(undefined, this.plugin, file);
 
-        let blockOrdinal = 1;
-        let block: Indexable | undefined;
-
-        let theorems: TheoremCalloutBlock[] = []
+        const theorems: TheoremCalloutBlock[] = [];
         let autoNumberedTheoremCount = 0;
         let mainTheorem: TheoremCalloutBlock | null = null;
 
-        const equationNumberInit = +(settings.eqNumberInit);
+        const equationNumberInit = Number(settings.eqNumberInit) || 0;
         let equationCount = 0;
         const eqPrefix = getEqNumberPrefix(this.plugin.app, file, settings);
-        const eqSuffix = settings.eqNumberSuffix;
 
-        while (block = this.load(`${file.path}/block${blockOrdinal++}`)) {
+        for (const block of page.$sections.flatMap((section) => section.$blocks)) {
             if (TheoremCalloutBlock.isTheoremCalloutBlock(block)) {
                 theorems.push(block);
-                if (block.$main) mainTheorem = block;
+                if (block.$isMarkedAsMain) mainTheorem = block;
+                block.$main = block.$isMarkedAsMain;
                 // Theorem numbers start at 1, and are incremented by 1 
                 // for each theorem callout.
                 // They may be additionally formatted according to the settings.
-                const resolvedSettings = Object.assign({}, settings, block.$settings);
+                const resolvedSettings: ResolvedMathSettings = Object.assign({}, settings, block.$settings);
                 if (block.$settings.number == 'auto') {
                     block.$index = autoNumberedTheoremCount;
-                    (resolvedSettings as ResolvedMathSettings)._index = autoNumberedTheoremCount++;
+                    resolvedSettings._index = autoNumberedTheoremCount++;
                 }
-                // const printName = formatTitle(this.plugin, file, resolvedSettings);
-                const mainTitle = formatTitleWithoutSubtitle(this.plugin, file, resolvedSettings);
-                const refName = this.formatMathLink(file, resolvedSettings, "refFormat");
-                block.$theoremMainTitle = mainTitle;
-                block.$refName = refName;
+                block.$theoremMainTitle = formatTitleWithoutSubtitle(this.plugin, file, resolvedSettings);
+                block.$refName = this.formatMathLink(file, resolvedSettings, "refFormat");
                 block.$titleSuffix = settings.titleSuffix;
             } else if (EquationBlock.isEquationBlock(block)) {
                 // Equation numbers start at settings.eqNumberInit, and are incremented by 1
-                // for eqch equation block that doesn't have a manual tag (i.e. \tag{...}) but
+                // for each equation block that doesn't have a manual tag (i.e. \tag{...}) but
                 // has any backlinks.
                 // If an equation block has a manual tag, it is used as printNames & refNames.
                 let printName: string | null = null;
-                let refName: string | null = null;
-                if (block.$manualTag) {
-                    printName = `(${block.$manualTag})`;
+                if (block.$manualTag !== null) {
+                    if (block.$manualTag) printName = `(${block.$manualTag})`;
                 } else if (!settings.numberOnlyReferencedEquations || block.$link && this.isLinked(block as Linkable)) {
                     block.$index = equationCount;
-                    printName = "(" + eqPrefix + CONVERTER[settings.eqNumberStyle](equationNumberInit + equationCount) + eqSuffix + ")";
+                    printName = "(" + eqPrefix + CONVERTER[settings.eqNumberStyle](equationNumberInit + equationCount) + settings.eqNumberSuffix + ")";
                     equationCount++;
                 }
-                if (printName !== null) refName = settings.eqRefPrefix + printName + settings.eqRefSuffix;
                 block.$printName = printName;
-                block.$refName = refName;
+                block.$refName = printName !== null ? settings.eqRefPrefix + printName + settings.eqRefSuffix : null;
             }
         }
 
-        if (this.plugin.extraSettings.setOnlyTheoremAsMain && theorems.length == 1 && theorems[0]) {
-            theorems[0].$main = true;
-            mainTheorem = theorems[0];
+        if (this.plugin.extraSettings.setOnlyTheoremAsMain && theorems.length == 1) {
+            mainTheorem = theorems[0]!;
+            mainTheorem.$main = true;
         }
 
-        const page = this.load(file.path);
-        if (MarkdownPage.isMarkdownPage(page)) {
-            // Always clear first so removing/changing the main theorem doesn't leave a stale note link.
-            page.$refName = undefined;
-            if (mainTheorem) {
-                const resolvedSettings = Object.assign({}, settings, mainTheorem.$settings);
-                (resolvedSettings as ResolvedMathSettings)._index = mainTheorem.$index;
-
-                if (!resolvedSettings.ignoreMainTheoremCalloutWithoutTitle || mainTheorem.$theoremSubtitle)
-                    page.$refName = this.formatMathLink(file, resolvedSettings, "noteMathLinkFormat");
-            }
+        page.$refName = undefined;
+        if (mainTheorem) {
+            const resolvedSettings: ResolvedMathSettings = Object.assign({}, settings, mainTheorem.$settings);
+            resolvedSettings._index = mainTheorem.$index;
+            if (!resolvedSettings.ignoreMainTheoremCalloutWithoutTitle || mainTheorem.$theoremSubtitle)
+                page.$refName = this.formatMathLink(file, resolvedSettings, "noteMathLinkFormat");
         }
 
-        this.plugin.indexManager.trigger("index-updated", file);
+        return this.updateLinkTexts(page);
+    }
+
+    /** Remember what links to this note look like, and return true if that differs from the last time. */
+    private updateLinkTexts(page: MarkdownPage): boolean {
+        const texts = JSON.stringify([
+            page.$refName,
+            ...[...page.$blocks].map(([id, block]) => MathBlock.isMathBlock(block) ? [id, block.$refName, block.$display] : null).filter(Boolean)
+        ]);
+        const isChanged = this.linkTexts.get(page.$path) !== texts;
+        this.linkTexts.set(page.$path, texts);
+        return isChanged;
     }
 
     formatMathLink(file: TFile, resolvedSettings: ResolvedMathSettings, key: "refFormat" | "noteMathLinkFormat"): string {
@@ -375,10 +311,12 @@ export type Substorer<T extends Indexable> = (
     add: <U extends Indexable>(object: U | U[], subindex?: Substorer<U>) => void
 ) => void;
 
-/** Type guard which checks if object[key] exists and is an iterable. */
-function iterableExists<T extends Record<string, any>, K extends string>(
-    object: T,
-    key: K
-): object is T & Record<K, Iterable<any>> {
-    return key in object && object[key] !== undefined && Symbol.iterator in object[key];
+/** Block IDs are case-insensitive in Obsidian: [[#^Eq]] is a link to ^eq. */
+function getLinkKey(link: Link): string {
+    if (link.type !== "block") return link.obsidianLink();
+    return Link.block(link.path, link.subpath?.toLowerCase() ?? '').obsidianLink();
+}
+
+function getLinkKeys(object: Indexable): string[] {
+    return object.$types.includes(LINKBEARING_TYPE) ? ((object as Indexable & { $links?: Link[] }).$links ?? []).map(getLinkKey) : [];
 }

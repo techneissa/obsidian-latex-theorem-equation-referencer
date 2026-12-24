@@ -1,95 +1,74 @@
-import { EquationBlock } from "index/typings/markdown";
-import { renderMath } from "obsidian";
+import { EquationBlock, MarkdownPage } from "index/typings/markdown";
+import { finishRenderMath, renderMath } from "obsidian";
 import { MathContextSettings } from "settings/settings";
-import { parseLatexComment } from "utils/parse";
+import { trimMathText } from "utils/parse";
+import { insertTagInMathText } from "./tag";
 
-// Interface for MathJax's typesetClear function
-interface MathJaxGlobal {
-    typesetClear?: (elements: HTMLElement[]) => void;
+export const DISPLAY_MATH = 'mjx-container.MathJax[display="true"]';
+
+/** Stores what an element has been rendered from, to avoid rendering the same thing again. */
+const RENDERED_FROM = 'data-cross-links-equation';
+
+/**
+ * Display the equation number in the given mjx-container element.
+ * @returns true if the element has been changed
+ */
+export function replaceMathTag(displayMathEl: HTMLElement, equation: EquationBlock, settings: Required<MathContextSettings>): boolean {
+    if (equation.$manualTag !== null) return false; // respect a tag (\tag{...}) manually set by the user
+
+    const mathText = getMathTextWithTag(equation, settings.lineByLine);
+    const renderedFrom = displayMathEl.getAttribute(RENDERED_FROM);
+    if (mathText === (renderedFrom ?? equation.$mathText)) return false;
+
+    let newEl: HTMLElement;
+    try {
+        newEl = renderMath(mathText, true);
+    } catch (error) {
+        console.warn("Cross-Links: Failed to render an equation with its number:", error);
+        return false; // keep the equation without a number
+    }
+
+    // Keep the element itself, because Obsidian and other plugins might have a reference to it.
+    // The attributes tell MathJax's stylesheet how to lay out the equation, for example `width="full"` if it has a number.
+    for (const { name } of Array.from(displayMathEl.attributes)) {
+        if (!name.startsWith('data-')) displayMathEl.removeAttribute(name);
+    }
+    for (const { name, value } of Array.from(newEl.attributes)) displayMathEl.setAttribute(name, value);
+    displayMathEl.replaceChildren(...Array.from(newEl.childNodes));
+    displayMathEl.setAttribute(RENDERED_FROM, mathText);
+
+    finishRenderMath();
+    return true;
 }
 
-interface WindowWithMathJax extends Window {
-    MathJax?: MathJaxGlobal;
+export function getMathTextWithTag(equation: EquationBlock, lineByLine?: boolean): string {
+    const tagContent = equation.$printName?.match(/^\((.+)\)$/)?.[1];
+    return tagContent ? insertTagInMathText(equation.$mathText, tagContent, lineByLine) : equation.$mathText;
 }
 
-export function clearMathJaxTypeset(element: HTMLElement): void {
-    // Clear MathJax's internal tracking of an element to prevent memory leaks
-    // when replacing content that contains typeset mathematics
-    // https://docs.mathjax.org/en/latest/web/typeset.html#updating-previously-typeset-content
-    if (typeof window !== 'undefined') {
-        const mathJax = (window as WindowWithMathJax).MathJax;
-        if (mathJax?.typesetClear) {
-            mathJax.typesetClear([element]);
+/**
+ * Find the equation displayed at the given line.
+ *
+ * The index can be a few seconds behind the text. So this checks that the equation in the index is the same as in the text,
+ * and if not, looks for the one that has been moved from the nearest line.
+ *
+ * @param getLines returns the text from line `start` to line `end`, inclusive
+ */
+export function findEquation(page: MarkdownPage, line: number, getLines: (start: number, end: number) => string): EquationBlock | null {
+    const isSame = (block: EquationBlock) =>
+        trimMathText(getLines(line, line + block.$position.end - block.$position.start)) === block.$mathText;
+
+    const block = page.getBlockByLineNumber(line);
+    if (EquationBlock.isEquationBlock(block) && block.$position.start === line && isSame(block)) return block;
+
+    if (!getLines(line, line).startsWith('$$')) return null; // inside a list, a callout, etc.
+
+    let nearest: EquationBlock | null = null;
+    for (const section of page.$sections) {
+        for (const block of section.$blocks) {
+            if (!EquationBlock.isEquationBlock(block) || !isSame(block)) continue;
+            if (!nearest || Math.abs(block.$position.start - line) < Math.abs(nearest.$position.start - line)) nearest = block;
         }
     }
-}
-
-export function replaceMathTag(displayMathEl: HTMLElement, equation: EquationBlock, settings: Required<MathContextSettings>) {
-    if (equation.$manualTag) return; // respect a tag (\tag{...}) manually set by the user
-
-    const taggedText = getMathTextWithTag(equation, settings.lineByLine);
-    if (taggedText) {
-        // Clear MathJax's internal tracking before replacing previously typeset content
-        // https://docs.mathjax.org/en/latest/web/typeset.html#updating-previously-typeset-content
-        clearMathJaxTypeset(displayMathEl);
-
-        const mjxContainerEl = renderMath(taggedText, true);
-        if (equation.$printName !== null) {
-            displayMathEl.setAttribute('width', 'full');
-            displayMathEl.style.cssText = mjxContainerEl.style.cssText;
-        } else {
-            displayMathEl.removeAttribute('width');
-            displayMathEl.removeAttribute('style');
-        }
-        displayMathEl.replaceChildren(...mjxContainerEl.childNodes);
-        // renderMath registers the temp wrapper — clear it after moving children out
-        clearMathJaxTypeset(mjxContainerEl);
-    }
-}
-
-export function getMathTextWithTag(equation: EquationBlock, lineByLine?: boolean): string | undefined {
-    if (equation.$printName !== null) {
-        const tagResult = equation.$printName.match(/^\((.*)\)$/);
-        if (tagResult && tagResult[1]) {
-            const tagContent = tagResult[1];
-            return insertTagInMathText(equation.$mathText, tagContent, lineByLine);
-        }
-    }
-    return equation.$mathText;
-}
-
-export function insertTagInMathText(text: string, tagContent: string, lineByLine?: boolean): string {
-    if (!lineByLine) return text + `\\tag{${tagContent}}`;
-
-    const alignResult = text.match(/^\s*\\begin\{align\}([\s\S]*)\\end\{align\}\s*$/);
-    if (!alignResult || !alignResult[1]) return text + `\\tag{${tagContent}}`;
-
-    const envStack: string[] = [];
-
-    // remove comments
-    let alignContent = alignResult[1]
-        .split('\n')
-        .map(line => parseLatexComment(line).nonComment)
-        .join('\n');
-    // add tags
-    let index = 1;
-    alignContent = alignContent
-        .split("\\\\")
-        .map((alignLine) => {
-            const pattern = /\\(?<which>begin|end)\{(?<env>.*?)\}/g;
-            let result;
-            while ((result = pattern.exec(alignLine)) !== null) {
-                const groups = result.groups;
-                if (!groups) continue;
-                const { which, env } = groups;
-                if (which === 'begin' && env) envStack.push(env);
-                else if (envStack.last() === env) envStack.pop();
-            }
-            if (envStack.length || !alignLine.trim() || alignLine.contains("\\nonumber")) return alignLine;
-            return alignLine + `\\tag{${tagContent}-${index++}}`;
-        }).join("\\\\");
-
-    if (index <= 2) return text + `\\tag{${tagContent}}`;
-
-    return "\\begin{align}" + alignContent + "\\end{align}";
+    return nearest;
 }

@@ -1,38 +1,35 @@
 import { Modal, Setting, Component, MarkdownRenderer, Notice } from "obsidian";
 
 import CrossLinksPlugin from "main";
-import { isPluginOlderThan } from "utils/obsidian";
 import { rewriteTheoremCalloutFromV1ToV2 } from "utils/plugin";
 
 
 export class MigrationModal extends Modal {
-    component: Component;
-    private timers: number[] = [];
+    private component = new Component();
 
     constructor(public plugin: CrossLinksPlugin) {
         super(plugin.app);
-        this.component = new Component();
-        this.plugin.addChild(this.component);
     }
 
     async onOpen() {
         let { contentEl, modalEl, titleEl } = this;
         contentEl.empty();
+        this.component.load();
 
         modalEl.querySelector('.modal-close-button')?.remove();
-        titleEl.setText("Convert theorem callouts' format from v1 to v2")
+        titleEl.setText("Convert Theorem Callouts From Version 1");
 
         const descEl = contentEl.createDiv();
         await MarkdownRenderer.render(
             this.app,
             `
-In order to enjoy LaTeX-like Theorem & Equation Referencer, you need to convert the old theorem format from Math Booster version 1:
+This converts the theorem callouts written with Math Booster version 1 in all notes, from
 
 \`\`\`md
 > [!math|{"type":"theorem","number":"auto","title":"Main result","label":"main-result","_index":0}] Theorem 1 (Main result).
 \`\`\`
 
-to the new format:
+to
 
 \`\`\`md
 > [!theorem] Main result
@@ -47,57 +44,40 @@ to the new format:
 
         await new Promise<void>((resolve) => {
             new Setting(contentEl)
-                .setName('Are you sure to proceed?')
+                .setName('Convert all notes?')
                 .addButton((button) => {
-                    button.setButtonText('Yes').setWarning().onClick(() => resolve())
+                    button.setButtonText('Convert').setWarning().onClick(() => resolve())
                 })
                 .addButton((button) => {
-                    button.setButtonText('No').onClick(() => this.close())
+                    button.setButtonText('Cancel').onClick(() => this.close())
                 });
         });
 
-        // @ts-ignore
-        if (!this.app.metadataCache.initialized || !this.plugin.indexManager.initialized) {
-            new Notice('Obsidian is still indexing the vault. Try again after the cache is fully initialized.');
+        if (!this.plugin.indexManager.initialized) {
+            new Notice('The vault is still being indexed. Try again in a moment.');
             return;
         }
 
         contentEl.empty();
 
-        const waitForCacheRefresh = new Setting(contentEl)
-            .setName('Preparing the fresh cache...');
+        let converted = 0;
+        const progress = new Setting(contentEl).setName('Converting...');
         await new Promise<void>((resolve) => {
-            waitForCacheRefresh.addProgressBar((bar) => {
-                let progress = 0;
-                const timer = window.setInterval(() => {
-                    bar.setValue(progress++)
-                    if (progress >= 100) {
-                        window.clearInterval(timer);
-                        resolve();
-                    }
-                }, 3 * 10);
-                this.timers.push(timer);
-            })
-        });
-        waitForCacheRefresh.setName('Preparing the fresh cache... Done!');
-
-        const converting = new Setting(contentEl)
-            .setName('Converting...')
-        // .then(setting => setting.controlEl.style.width = '50px');
-        await new Promise<void>((resolve) => {
-            converting.addProgressBar(async (bar) => {
+            progress.addProgressBar(async (bar) => {
                 const files = this.app.vault.getMarkdownFiles();
-                let done = 0;
-                const all = files.length;
-                for (const file of files) {
-                    await rewriteTheoremCalloutFromV1ToV2(this.plugin, file);
-                    bar.setValue(done++ / all * 100);
+                for (const [i, file] of files.entries()) {
+                    try {
+                        if (await rewriteTheoremCalloutFromV1ToV2(this.plugin, file)) converted++;
+                    } catch (error) {
+                        console.error(`${this.plugin.manifest.name}: Failed to convert ${file.path}:`, error);
+                        new Notice(`Failed to convert ${file.path}.`);
+                    }
+                    bar.setValue((i + 1) / files.length * 100);
                 }
-                bar.setValue(100);
                 resolve();
             })
         });
-        converting.setName('Converting... Done!');
+        progress.setName(`Converted ${converted} note${converted === 1 ? '' : 's'}.`);
 
         new Setting(contentEl)
             .addButton((button) => {
@@ -110,13 +90,5 @@ to the new format:
     onClose() {
         this.contentEl.empty();
         this.component.unload();
-        this.plugin.removeChild(this.component);
-        
-        // Clean up any remaining timers to prevent memory leaks
-        for (const timer of this.timers) {
-            window.clearInterval(timer);
-        }
-        this.timers = [];
     }
-
 }

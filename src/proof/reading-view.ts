@@ -1,137 +1,81 @@
 import CrossLinksPlugin from "main";
-import { App, MarkdownPostProcessorContext, MarkdownRenderChild, TFile } from "obsidian";
+import { MarkdownPostProcessorContext, MarkdownRenderChild, TFile } from "obsidian";
+import { isEqualToOrChildOf } from "utils/obsidian";
 import { resolveSettings } from "utils/plugin";
-import { makeProofClasses, makeProofElement } from "./common";
-import { renderMarkdown } from "utils/render";
-import { Profile } from "settings/profile";
-import { clearMathJaxTypeset } from "equations/common";
+import { makeProofClasses, makeProofElement, parseProof } from "./common";
+import { renderInlineMarkdown } from "utils/render";
 
 export const createProofProcessor = (plugin: CrossLinksPlugin) => (element: HTMLElement, context: MarkdownPostProcessorContext) => {
     if (!plugin.extraSettings.enableProof) return;
 
-    const { app } = plugin;
-
-    const file = app.vault.getAbstractFileByPath(context.sourcePath);
+    const file = plugin.app.vault.getAbstractFileByPath(context.sourcePath);
     if (!(file instanceof TFile)) return;
 
     const settings = resolveSettings(undefined, plugin, file);
-    const codes = element.querySelectorAll<HTMLElement>("code");
-    for (const code of codes) {
-        const text = code.textContent;
-        if (!text) continue;
-
-        if (text.startsWith(settings.beginProof)) {
-            const rest = text.slice(settings.beginProof.length);
-            let displayMatch;
-            if (!rest) {
-                context.addChild(new ProofRenderer(app, plugin, code, "begin", file));
-            } else if (displayMatch = rest.match(/^\[(.*)\]$/)) {
-                const display = displayMatch[1];
-                context.addChild(new ProofRenderer(app, plugin, code, "begin", file, display));
-            }
-        } else if (code.textContent == settings.endProof) {
-            context.addChild(new ProofRenderer(app, plugin, code, "end", file));
-        }
+    for (const code of element.querySelectorAll<HTMLElement>(":not(pre) > code")) {
+        const proof = parseProof(code.textContent ?? "", settings);
+        if (proof) context.addChild(new ProofRenderer(plugin, code, proof.which, file, proof.display));
     }
 };
 
 
-function parseAtSignLink(codeEl: HTMLElement) {
-    const next = codeEl.nextSibling;
-    const afterNext = next?.nextSibling;
-    const afterAfterNext = afterNext?.nextSibling;
-    if (!(next && afterNext instanceof HTMLElement)) return;
+/** Find the link in `\begin{proof}`@[[link]], and remove the "@". */
+function takeLinks(codeEl: HTMLElement): HTMLElement[] {
+    const atSign = codeEl.nextSibling;
+    const link = atSign?.nextSibling;
+    if (atSign?.nodeType !== Node.TEXT_NODE || atSign.textContent !== "@" || !(link instanceof HTMLElement)) return [];
 
-    if (next.nodeType !== Node.TEXT_NODE || next.textContent !== "@") return;
-
-    // MathLinks: original + styled clone
-    if (
-        afterNext.matches("a.original-internal-link")
-        && afterAfterNext instanceof HTMLElement
-        && afterAfterNext.matches("a.mathLink-internal-link")
-    ) {
-        return { atSign: next, links: [afterNext, afterAfterNext] };
-    }
-
-    // Without MathLinks: plain internal link after @
-    if (afterNext.matches("a.internal-link")) {
-        return { atSign: next, links: [afterNext] };
-    }
+    // MathLinks replaces the original link by a clone with the displayed text changed
+    const clone = link.nextSibling;
+    const links = link.matches("a.original-internal-link") && clone instanceof HTMLElement && clone.matches("a.mathLink-internal-link")
+        ? [link, clone]
+        : link.matches("a.internal-link") ? [link] : [];
+    if (links.length) atSign.remove();
+    return links;
 }
 
-export class ProofRenderer extends MarkdownRenderChild {
-    atSignParseResult: { atSign: ChildNode, links: HTMLElement[] } | undefined;
+class ProofRenderer extends MarkdownRenderChild {
+    /** The links to the theorem that is being proved. */
+    private links: HTMLElement[] = [];
 
-    constructor(public app: App, public plugin: CrossLinksPlugin, containerEl: HTMLElement, public which: "begin" | "end", public file: TFile, public display?: string) {
+    constructor(public plugin: CrossLinksPlugin, containerEl: HTMLElement, public which: "begin" | "end", public file: TFile, public display?: string) {
         super(containerEl);
-        this.atSignParseResult = parseAtSignLink(this.containerEl);
     }
 
     onload(): void {
         this.update();
-        this.registerEvent(
-            this.plugin.indexManager.on("local-settings-updated", (file) => {
-                if (file == this.file) {
-                    this.update();
-                }
-            })
-        );
-        this.registerEvent(
-            this.plugin.indexManager.on("global-settings-updated", () => {
-                this.update();
-            })
-        );
+        this.registerEvent(this.plugin.indexManager.on("local-settings-updated", (file) => {
+            if (isEqualToOrChildOf(this.file, file)) this.update();
+        }));
+        this.registerEvent(this.plugin.indexManager.on("global-settings-updated", () => this.update()));
     }
 
-    update(): void {
+    async update() {
         const settings = resolveSettings(undefined, this.plugin, this.file);
         const profile = this.plugin.extraSettings.profiles[settings.profile];
         if (!profile) return;
 
-        /**
-         * `\begin{proof}`@[[<link to Theorem 1>]] => Proof of Theorem 1.
-         */
-        const atSignParseResult = this.atSignParseResult ?? parseAtSignLink(this.containerEl);
-        if (atSignParseResult) {
-            const { atSign, links } = atSignParseResult;
+        if (this.which === "begin" && !this.links.length) this.links = takeLinks(this.containerEl);
+
+        if (this.links.length) {
+            // `\begin{proof}`@[[<link to Theorem 1>]] => Proof of Theorem 1.
+            const { linkedBeginPrefix, linkedBeginSuffix } = profile.body.proof;
             const newEl = createSpan({ cls: makeProofClasses(this.which, profile) });
-            newEl.replaceChildren(profile.body.proof.linkedBeginPrefix, ...links, profile.body.proof.linkedBeginSuffix);
-            this.containerEl.replaceWith(newEl);
-            this.containerEl = newEl;
-            this.atSignParseResult = undefined;
-            atSign.textContent = "";
-            return;
+            newEl.append(linkedBeginPrefix, ...this.links, linkedBeginSuffix);
+            this.replace(newEl);
+        } else if (this.display) {
+            // `\begin{proof}[Foo.]` => Foo.
+            const newEl = createSpan({ cls: makeProofClasses(this.which, profile) });
+            newEl.append(...await renderInlineMarkdown(this.plugin.app, this.display, this.file.path, this));
+            this.replace(newEl);
+        } else {
+            // `\begin{proof}` => Proof.
+            this.replace(makeProofElement(this.which, profile));
         }
+    }
 
-        /**
-         * `\begin{proof}[Foo.]` => Foo.
-         */
-        if (this.display) {
-            this.renderDisplay(profile);
-            return;
-        }
-
-        /**
-         * `\begin{proof}` => Proof.
-         */
-        const newEl = makeProofElement(this.which, profile);
+    private replace(newEl: HTMLElement) {
         this.containerEl.replaceWith(newEl);
         this.containerEl = newEl;
     }
-
-    async renderDisplay(profile: Profile) {
-        if (this.display) {
-            const children = await renderMarkdown(this.display, this.file.path, this.plugin);
-            if (children) {
-                // Clear MathJax tracking before replacing content that may contain math
-                clearMathJaxTypeset(this.containerEl);
-                
-                const el = createSpan({ cls: makeProofClasses(this.which, profile) });
-                el.replaceChildren(...children);
-                this.containerEl.replaceWith(el);
-                this.containerEl = el;
-            }
-        }
-    }
 }
-

@@ -1,83 +1,74 @@
-import { App, ExtraButtonComponent, MarkdownPostProcessorContext, MarkdownRenderChild, MarkdownView, Notice, TFile, editorInfoField } from "obsidian";
+import { App, ExtraButtonComponent, MarkdownPostProcessorContext, MarkdownRenderChild, MarkdownView, Notice, TFile } from "obsidian";
 
 import CrossLinksPlugin from 'main';
 import { TheoremCalloutModal } from 'settings/modals';
-import { TheoremCalloutSettings, TheoremCalloutPrivateFields } from 'settings/settings';
-import { generateTheoremCalloutFirstLine, isTheoremCallout, resolveSettings } from 'utils/plugin';
+import { isTheoremCallout, resolveSettings } from 'utils/plugin';
 import { isEditingView } from 'utils/editor';
+import { NoteText, readTheoremLabel, theoremEdits } from 'utils/edits';
 import { capitalize } from 'utils/general';
 import { formatTitleWithoutSubtitle } from "utils/format";
 import { renderTextWithMath } from "utils/render";
-import { MarkdownPage, TheoremCalloutBlock } from "index/typings/markdown";
-import { MathIndex } from 'index/math-index';
-import { parseTheoremCalloutMetadata, readTheoremCalloutSettings } from 'utils/parse';
-import { THEOREM_LIKE_ENV_ID_PREFIX_MAP, THEOREM_LIKE_ENV_PREFIX_ID_MAP, TheoremLikeEnvID, TheoremLikeEnvPrefix } from 'env';
-import { getIO } from 'file-io';
-import { MutationObservingChild, getSectionCacheFromMouseEvent, getSectionCacheOfDOM, isPdfExport, resolveLinktext } from 'utils/obsidian';
-import { clearMathJaxTypeset } from "equations/common";
+import { TheoremCalloutBlock } from "index/typings/markdown";
+import { readTheoremCalloutSettings, readTheoremCalloutType } from 'utils/parse';
+import { THEOREM_LIKE_ENV_ID_PREFIX_MAP, TheoremLikeEnvID } from 'env';
+import { editNote, readNote } from 'file-io';
+import { isPdfExport } from 'utils/obsidian';
+import { DisplayedPart, findRenderedBlock, getDisplayedPart } from "utils/rendered-block";
+import { ResolvedMathSettings } from "settings/settings";
+
+/** The 0-based index of a theorem callout among the auto-numbered ones in the note. Only used in Live Preview and PDF export. */
+export const THEOREM_INDEX = 'data-theorem-index';
 
 
-export const createTheoremCalloutPostProcessor = (plugin: CrossLinksPlugin) => async (element: HTMLElement, context: MarkdownPostProcessorContext) => {
+export const createTheoremCalloutPostProcessor = (plugin: CrossLinksPlugin) => (element: HTMLElement, context: MarkdownPostProcessorContext) => {
     const file = plugin.app.vault.getAbstractFileByPath(context.sourcePath) ?? plugin.app.workspace.getActiveFile();
-    if (!(file instanceof TFile)) return null;
+    if (!(file instanceof TFile)) return;
 
     const pdf = isPdfExport(element);
-    let index = 0; // for numbering theorems in PDf export
+    let index = 0; // for numbering theorems in PDF export
 
-    for (const calloutEl of element.querySelectorAll<HTMLElement>(`.callout`)) {
-        const type = calloutEl.getAttribute('data-callout')!.toLowerCase();
+    for (const calloutEl of element.querySelectorAll<HTMLElement>('.callout')) {
+        if (!isTheoremCallout(plugin, calloutEl.getAttribute('data-callout') ?? '')) continue;
 
-        if (isTheoremCallout(plugin, type)) {
-            if (pdf) { // preprocess for theorem numbering in PDF export
-                const settings = readSettingsFromEl(calloutEl);
-                if (settings?.number === 'auto') calloutEl.setAttribute('data-theorem-index', String(index++));
-            }
-
-            const theoremCallout = new TheoremCalloutRenderer(calloutEl, context, file, plugin);
-            context.addChild(theoremCallout);
+        if (pdf && !isNestedCallout(calloutEl) && readSettingsFromEl(calloutEl)?.number === 'auto') {
+            calloutEl.setAttribute(THEOREM_INDEX, String(index++));
         }
+        context.addChild(new TheoremCalloutRenderer(calloutEl, context, file, plugin));
     }
 }
 
+/** Only top-level callouts are numbered. */
+export function isNestedCallout(calloutEl: HTMLElement): boolean {
+    return calloutEl.parentElement?.closest('.callout, .internal-embed, .hover-popover')?.matches('.callout') ?? false;
+}
 
-export interface TheoremCalloutInfo {
+
+/** What the title is made of, except for the subtitle, which Obsidian has already rendered. */
+interface TheoremCalloutInfo {
     /** e.g. Theorem 1.1 (Cauchy-Schwarz) -> "theorem" */
-    theoremType: string;
+    type: string;
     /** e.g. Theorem 1.1 (Cauchy-Schwarz) -> "Theorem 1.1" */
-    theoremMainTitle: string;
-    /** e.g. Theorem 1.1 (Cauchy-Schwarz) -> "Cauchy-Schwarz" */
-    theoremSubtitleEl: HTMLElement | null;
+    mainTitle: string;
     titleSuffix: string;
 }
 
 
 /**
- * Renders theorem callouts. The rendering strategy varys depending on the given situation:
- * 
- * Reading view: 
- *     Use the index. Listen to the index update event.
- * Live preview: 
- *     The index might be out-of-date. Also, context.getSectionInfo() returns null. 
- *     Thus, I'm currently taking a rather hacky or dirty approach, where I set "data-theorem-index" attribute 
- *     indicating a 0-based index of auto-numbered theorems in a document for every editor updates 
- *     using a CodeMirror6 view plugin called theoremCalloutNumberingViewPlugin.
- * Embeds: 
- *     Read the target note path and the block id from the `src` attribute, and 
- *     use it to find the corresponding TheoremCalloutBlock object from the index.
- * Hover popover: 
- *     The core page preview plugin is patched (src/patches/page-preview.ts) so that the linktext is 
- *     saved in the plugin instance. Read it then proceed as in the embed case.
+ * Renders the titles of theorem callouts. How to get the number depends on the situation:
+ *
+ * Reading view, embeds & hover popovers:
+ *     Use the index. See utils/rendered-block.ts.
+ * Live Preview:
+ *     The index might be out-of-date. Also, context.getSectionInfo() returns null.
+ *     So theorem-callouts/view-plugin.ts sets the "data-theorem-index" attribute for every editor update.
+ * PDF export:
+ *     The post processor above sets the attribute.
  */
 class TheoremCalloutRenderer extends MarkdownRenderChild {
     app: App;
-    index: MathIndex;
-    observer: MutationObservingChild;
-    /** The info on which the last DOM update was based on. Used to reduce redundant updates. */
-    info: TheoremCalloutInfo | null = null;
-    /** Set to the linktext when this theorem callout is inside an embed or a hover page preview. */
-    linktext: string | null = null;
-    editButton: HTMLElement | null = null;
-    private updateTimer: number | null = null;
+    private part: DisplayedPart | null = null;
+    private editButton: HTMLElement | null = null;
+    private timer: number | null = null;
 
     constructor(
         containerEl: HTMLElement,
@@ -87,416 +78,201 @@ class TheoremCalloutRenderer extends MarkdownRenderChild {
     ) {
         super(containerEl);
         this.app = plugin.app;
-        this.index = plugin.indexManager.index;
-
-        // update: for Live Preview & PDF export
-        this.addChild(this.observer = new MutationObservingChild(this.containerEl, (mutations) => {
-            for (const mutation of mutations) {
-                if (mutation.oldValue !== this.containerEl.getAttribute('data-theorem-index')) {
-                    this.update();
-                }
-            }
-        }, {
-            attributeFilter: ['data-theorem-index'],
-            attributeOldValue: true,
-        }))
-
-        // update when the math index is updated
-        this.registerEvent(this.plugin.indexManager.on('index-updated', (file) => {
-            if (file.path === this.file.path) {
-                this.update();
-            }
-        }));
-
-        // remove the edit button when the relevent setting is disabled
-        this.registerEvent(this.plugin.indexManager.on('global-settings-updated', () => {
-            if (this.plugin.extraSettings.showTheoremCalloutEditButton) {
-                this.addEditButton();
-            } else {
-                this.removeEditButton();
-            }
-        }));
-        
-        // Ensure cleanup on unload
-        this.register(() => {
-            this.clearTimer();
-            this.removeEditButton();
-            if (this.observer) {
-                this.observer.unload();
-            }
-        });
-    }
-
-    private clearTimer() {
-        if (this.updateTimer !== null) {
-            window.clearTimeout(this.updateTimer);
-            this.updateTimer = null;
-        }
-    }
-
-    getPage(): MarkdownPage | null {
-        const page = this.plugin.indexManager.index.load(this.context.sourcePath);
-        if (MarkdownPage.isMarkdownPage(page)) return page;
-        return null;
-    }
-
-    isLivePreview(): boolean {
-        return this.containerEl.closest('[src]') === null && this.containerEl.closest('.markdown-source-view.is-live-preview') !== null;
     }
 
     onload() {
+        const { indexManager } = this.plugin;
+
+        const observer = new MutationObserver(() => this.update());
+        observer.observe(this.containerEl, { attributeFilter: [THEOREM_INDEX] });
+        this.register(() => observer.disconnect());
+
+        this.registerEvent(indexManager.on('index-updated', (file) => {
+            if (file.path === this.file.path) this.update();
+        }));
+        this.registerEvent(indexManager.on('index-initialized', () => this.update()));
+
         this.update();
+        // The element is not in an embed or a popover until Obsidian has put it there
+        this.timer = window.setTimeout(() => this.update());
+    }
+
+    onunload() {
+        if (this.timer !== null) window.clearTimeout(this.timer);
+        this.editButton?.remove();
+        this.editButton = null;
     }
 
     update() {
-        const existingMainTitleEl = this.containerEl.querySelector<HTMLElement>(".theorem-callout-main-title");
-
-        if (existingMainTitleEl && this.isLivePreview()) {
-            // only update the main title part (e.g. "Theorem 1.2")
-
-            // Here, settings.title might be incorrect (e.g. "Theorem 1.2 (Cauchy-Schwarz)" instead of "Cauchy-Schwarz"), 
-            // but it is not a problem because we are only updating the main title part.
-            const settings: (TheoremCalloutSettings & TheoremCalloutPrivateFields) | null = readSettingsFromEl(this.containerEl);
-            if (!settings) return null;
-
-            const livePreviewIndex = this.containerEl.getAttribute('data-theorem-index');
-            if (livePreviewIndex !== null) settings._index = +livePreviewIndex;
-
-            const resolvedSettings = resolveSettings(settings, this.plugin, this.file);
-            const newMainTitle = formatTitleWithoutSubtitle(this.plugin, this.file, resolvedSettings);
-
-            existingMainTitleEl.setText(newMainTitle);
-            this.info = null;
-
-            return;
-        }
-
-        let block = this.getTheoremCalloutInfoFromIndex();
-        let info: TheoremCalloutInfo | null = block ?? this.getTheoremCalloutInfoFromEl();
-        if (!info) {
-            this.info = null;
-            return
-        }
-
-        if (!this.info || TheoremCalloutRenderer.areDifferentInfo(info, this.info)) {
-            this.renderTitle(info, existingMainTitleEl);
-            this.addCssClasses(info);
-            this.addEditButton();
-
-            this.info = info;
-        }
-
-        // In embeds or hover popover, we can get an incorrect TheoremCalloutBlock because 
-        // MarkdownPostProcessorContext.getSectionInfo() returns incorrect line numbers.
-        // So we have to correct it manually.
-        this.clearTimer();
-        this.updateTimer = window.setTimeout(() => {
-            this.updateTimer = null;
-            // hover editor has no problem with line numbers, so there is no job to do!
-            if (this.containerEl.closest('.hover-popover.hover-editor')) return;
-
-            const update = this.correctEmbedOrHoverPagePreview(block, info!); // correct line number
-            if (update) {
-                block = update.block;
-                this.info = info = update.info;
-            }
-        });
-    }
-
-    correctEmbedOrHoverPagePreview(block: (TheoremCalloutInfo & { blockId?: string }) | null, info: TheoremCalloutInfo) {
-        // For embeds, we can get the linktext from the "src" attribute.
-        // In the case of hover page preview, we cannot get the linktext from the "src" attribute.
-        // So we patched the core page preview plugin so that it saves the linktext in the plugin instance.
-        // See src/patches/page-preview.ts
-        let linktext = this.containerEl.closest('[src]')?.getAttribute('src');
-
-        if (!linktext) {
-            const hoverEl = this.containerEl.closest<HTMLElement>('.hover-popover:not(.hover-editor)');
-            if (hoverEl) {
-                // The current context is hover page preview; read the linktext saved in the plugin instance.
-                linktext = this.plugin.lastHoverLinktext;
-
-                if (!linktext) {
-                    // somehow failed to get the linktext; abort.
-                    const update = this.correctHoverWithoutSrc();
-                    if (update) {
-                        block = update.block;
-                        this.info = info = update.info;
-                    }
-                    return;
-                }
-            }
-        }
-
-        if (linktext) {
-            this.linktext = linktext;
-            const { file, subpathResult: result } = resolveLinktext(this.app, linktext, this.context.sourcePath) ?? {};
-            if (!file || !result) return;
-
-            const page = this.index.load(file.path);
-            if (!MarkdownPage.isMarkdownPage(page)) return;
-
-            if (result.type === 'block') {
-                if (result.block.id !== block?.blockId) {
-                    const _block = page.$blocks.get(result.block.id);
-                    if (TheoremCalloutBlock.isTheoremCalloutBlock(_block)) {
-                        info = block = this.blockToInfo(_block);
-                        if (!this.info || TheoremCalloutRenderer.areDifferentInfo(info, this.info)) {
-                            this.renderTitle(info);
-                            this.addCssClasses(info);
-                        }
-                    }
-                }
-            } else if (result.type === 'heading') {
-                const _block = page.getBlockByLineNumber(result.start.line);
-                if (TheoremCalloutBlock.isTheoremCalloutBlock(_block)) {
-                    info = block = this.blockToInfo(_block);
-                    if (!this.info || TheoremCalloutRenderer.areDifferentInfo(info, this.info)) {
-                        this.renderTitle(info);
-                        this.addCssClasses(info);
-                    }
-                }
-            }
-        }
-
-        this.addEditButton();
-
-        return { block, info };
-    }
-
-    correctHoverWithoutSrc() {
-        const block = null;
-        const info = this.getTheoremCalloutInfoFromEl();
+        const info = this.getInfo();
         if (!info) return;
-
-        if (!this.info || TheoremCalloutRenderer.areDifferentInfo(info, this.info)) {
-            this.renderTitle(info);
-            this.addCssClasses(info);
-        }
-
-        this.removeEditButton();
-
-        return { block, info };
+        this.renderTitle(info);
+        this.updateCssClasses(info);
+        this.updateEditButton();
     }
 
-    /** Find the corresponding TheoremCalloutBlock object from the index. */
-    findTheoremCalloutBlock(lineOffset: number = 0): TheoremCalloutBlock | null {
-        const page = this.getPage();
-        if (!page) return null;
-
-        const info = this.context.getSectionInfo(this.containerEl);
-        if (!info) return null;
-
-        const block = page.getBlockByLineNumber(info.lineStart + lineOffset) ?? page.getBlockByLineNumber(info.lineEnd + lineOffset);
-        if (!TheoremCalloutBlock.isTheoremCalloutBlock(block)) return null;
-
-        return block;
-    }
-
-    blockToInfo(block: TheoremCalloutBlock): TheoremCalloutInfo & { blockId?: string } {
-        let theoremSubtitleEl: HTMLElement | null = null;
-
-        if (block.$theoremSubtitle) {
-            theoremSubtitleEl = createSpan({ cls: "theorem-callout-subtitle" });
-            const subtitle = renderTextWithMath(`(${block.$theoremSubtitle})`);
-            theoremSubtitleEl.replaceChildren(...subtitle);
-        }
-
-        return {
-            theoremType: block.$theoremType,
-            theoremMainTitle: block.$theoremMainTitle,
-            theoremSubtitleEl,
-            titleSuffix: block.$titleSuffix,
-            blockId: block.$blockId,
-        };
-    }
-
-    getTheoremCalloutInfoFromIndex(): TheoremCalloutInfo & { blockId?: string } | null {
-        const block = this.findTheoremCalloutBlock();
-        if (!block) return null;
-        return this.blockToInfo(block);
-    }
-
-    // this method is expected to be called for live preview only
-    getTheoremCalloutInfoFromEl(): TheoremCalloutInfo | null {
-        const settings: (TheoremCalloutSettings & TheoremCalloutPrivateFields) | null = readSettingsFromEl(this.containerEl);
+    private getInfo(): TheoremCalloutInfo | null {
+        const settings = readSettingsFromEl(this.containerEl);
         if (!settings) return null;
-        const livePreviewIndex = this.containerEl.getAttribute('data-theorem-index');
-        if (livePreviewIndex !== null) settings._index = +livePreviewIndex;
-        const resolvedSettings = resolveSettings(settings, this.plugin, this.file);
 
-        let theoremSubtitleEl = this.containerEl.querySelector<HTMLElement>('.theorem-callout-subtitle');
-        if (theoremSubtitleEl === null) {
-            const titleInnerEl = this.containerEl.querySelector<HTMLElement>('.callout-title-inner');
-            if (titleInnerEl?.childNodes.length) {
-                if (titleInnerEl.textContent !== capitalize(settings.type) && titleInnerEl.textContent !== capitalize(THEOREM_LIKE_ENV_ID_PREFIX_MAP[settings.type as TheoremLikeEnvID])) {
-                    theoremSubtitleEl = createSpan({ cls: "theorem-callout-subtitle" });
-                    theoremSubtitleEl.replaceChildren('(', ...titleInnerEl.childNodes, ')');
-                }
-            }
+        const block = this.findBlock();
+        const resolvedSettings: ResolvedMathSettings = resolveSettings(settings, this.plugin, this.file);
+        if (block?.$theoremMainTitle) {
+            return { type: settings.type, mainTitle: block.$theoremMainTitle, titleSuffix: resolvedSettings.titleSuffix };
         }
 
+        const index = this.containerEl.getAttribute(THEOREM_INDEX);
+        if (index !== null) resolvedSettings._index = +index;
         return {
-            theoremType: settings.type,
-            theoremMainTitle: formatTitleWithoutSubtitle(this.plugin, this.file, resolvedSettings),
-            theoremSubtitleEl,
+            type: settings.type,
+            mainTitle: formatTitleWithoutSubtitle(this.plugin, this.file, resolvedSettings),
             titleSuffix: resolvedSettings.titleSuffix
         };
     }
 
-    renderTitle(info: TheoremCalloutInfo, existingMainTitleEl?: HTMLElement | null) {
-        const titleInner = this.containerEl.querySelector<HTMLElement>('.callout-title-inner');
-        // Themes/canvas/partial DOM can omit this node — fail soft instead of crashing render.
-        if (!titleInner) return;
+    /** Find the corresponding block in the index. */
+    private findBlock(): TheoremCalloutBlock | null {
+        if (!this.containerEl.isConnected || isNestedCallout(this.containerEl)) return null;
 
-        const newMainTitleEl = createSpan({
-            text: info.theoremMainTitle,
-            cls: "theorem-callout-main-title"
+        const page = this.plugin.indexManager.index.getMarkdownPage(this.file.path);
+        this.part ??= getDisplayedPart(this.plugin, this.containerEl, this.file.path);
+        const block = findRenderedBlock(page, this.part, this.context, this.containerEl, ({ page, line, text }) => {
+            const header = text.split('\n')[0]!;
+            // The index might be behind the text, so make sure that it is the same callout
+            const isSame = (block: TheoremCalloutBlock) => {
+                const settings = readTheoremCalloutSettings(header);
+                return settings?.type === block.$settings.type && settings.number === block.$settings.number && settings.title === block.$settings.title;
+            };
+            const block = page.getBlockByLineNumber(line);
+            if (TheoremCalloutBlock.isTheoremCalloutBlock(block) && isSame(block)) return block;
+
+            const candidates = page.$sections.flatMap((section) => section.$blocks).filter(TheoremCalloutBlock.isTheoremCalloutBlock).filter(isSame);
+            return candidates.length === 1 ? candidates[0] : null;
         });
+        return TheoremCalloutBlock.isTheoremCalloutBlock(block ?? undefined) ? block as TheoremCalloutBlock : null;
+    }
 
-        if (existingMainTitleEl) {
-            // only update the main title part
-            existingMainTitleEl.replaceWith(newMainTitleEl);
+    private renderTitle(info: TheoremCalloutInfo) {
+        const titleEl = this.containerEl.querySelector<HTMLElement>(':scope > .callout-title > .callout-title-inner');
+        if (!titleEl) return;
+
+        let mainTitleEl = titleEl.querySelector<HTMLElement>(':scope > .theorem-callout-main-title');
+        if (!mainTitleEl) {
+            // This is the first time, so the title is still as Obsidian has rendered it
+            mainTitleEl = createSpan({ cls: 'theorem-callout-main-title' });
+            const subtitle = this.takeSubtitle(titleEl, info.type);
+            const suffixEl = createSpan({ cls: 'theorem-callout-title-suffix' });
+            if (subtitle.length) {
+                const subtitleEl = createSpan({ cls: 'theorem-callout-subtitle' });
+                subtitleEl.append('(', ...subtitle, ')');
+                titleEl.replaceChildren(mainTitleEl, ' ', subtitleEl, suffixEl);
+            } else {
+                titleEl.replaceChildren(mainTitleEl, suffixEl);
+            }
+        }
+
+        // Changing the DOM only when necessary keeps the text selection
+        if (mainTitleEl.textContent !== info.mainTitle) mainTitleEl.textContent = info.mainTitle;
+        const suffixEl = titleEl.querySelector(':scope > .theorem-callout-title-suffix');
+        if (suffixEl && suffixEl.textContent !== info.titleSuffix) suffixEl.textContent = info.titleSuffix;
+    }
+
+    /** Get the title written by the user, or nothing if it is the default one, i.e. the callout type. */
+    private takeSubtitle(titleEl: HTMLElement, type: string): (Node | string)[] {
+        if (this.containerEl.getAttribute('data-callout') === 'math') {
+            // In the version-1 format, the title is in the metadata
+            const title = readSettingsFromEl(this.containerEl)?.title;
+            return title ? renderTextWithMath(title) : [];
+        }
+        const defaults = [type, THEOREM_LIKE_ENV_ID_PREFIX_MAP[type as TheoremLikeEnvID] ?? type].map(capitalize);
+        return defaults.includes(titleEl.textContent?.trim() ?? '') ? [] : Array.from(titleEl.childNodes);
+    }
+
+    private updateCssClasses(info: TheoremCalloutInfo) {
+        const { theoremCalloutStyle, theoremCalloutFontInherit, profile } = resolveSettings(undefined, this.plugin, this.file);
+        const classes = ["theorem-callout", "theorem-callout-" + info.type];
+        for (const tag of this.plugin.extraSettings.profiles[profile]?.meta.tags ?? []) classes.push("theorem-callout-" + tag);
+        if (theoremCalloutStyle !== "Custom") {
+            classes.push("theorem-callout-" + theoremCalloutStyle.toLowerCase());
+            if (theoremCalloutFontInherit) classes.push("theorem-callout-font-family-inherit");
+        }
+
+        const { classList } = this.containerEl;
+        for (const cls of Array.from(classList)) {
+            if (cls.startsWith('theorem-callout') && !classes.includes(cls)) classList.remove(cls);
+        }
+        classList.add(...classes);
+    }
+
+    private updateEditButton() {
+        const isShown = this.plugin.extraSettings.showTheoremCalloutEditButton && !isNestedCallout(this.containerEl);
+        if (!isShown) {
+            this.editButton?.remove();
+            this.editButton = null;
+        } else if (!this.editButton) {
+            const button = new ExtraButtonComponent(this.containerEl)
+                .setIcon("settings-2")
+                .setTooltip("Edit theorem callout");
+            this.editButton = button.extraSettingsEl;
+            this.editButton.addClass("theorem-callout-setting-button");
+            this.editButton.addEventListener("click", (event) => {
+                event.stopPropagation();
+                this.openEditModal();
+            });
+        }
+    }
+
+    private async openEditModal() {
+        const { plugin, file } = this;
+
+        // Get the line number BEFORE opening the modal, because it needs the editor
+        const lineNumber = this.getLineNumber();
+        const note = new NoteText(await readNote(plugin, file));
+        const line = lineNumber !== null ? note.lines[lineNumber] : undefined;
+        const settings = line !== undefined ? readTheoremCalloutSettings(line, plugin.extraSettings.excludeExampleCallout) : undefined;
+        const shown = readSettingsFromEl(this.containerEl);
+        if (lineNumber === null || line === undefined || !settings || settings.type !== shown?.type || settings.number !== shown.number) {
+            new Notice(`${plugin.manifest.name}: This callout could not be found in the note. Try again in a moment.`);
             return;
         }
 
-        // Clear MathJax tracking if replacing content that may contain math
-        clearMathJaxTypeset(titleInner);
-
-        const titleElements: (HTMLElement | string)[] = [newMainTitleEl];
-
-        if (info.theoremSubtitleEl) {
-            titleElements.push(" ", info.theoremSubtitleEl);
-        }
-        if (info.titleSuffix) {
-            titleElements.push(info.titleSuffix);
-        }
-
-        titleInner.replaceChildren(...titleElements);
+        const { legacy, ...current } = settings;
+        new TheoremCalloutModal(
+            this.app, plugin, file,
+            async (newSettings) => {
+                const done = await editNote(plugin, file, (note) => theoremEdits(note, lineNumber, line, newSettings));
+                if (!done) new Notice(`${plugin.manifest.name}: The note has changed in the meantime, so the callout was not edited.`);
+            },
+            "Confirm", "Edit Theorem Callout",
+            { ...current, label: readTheoremLabel(note.lines, lineNumber) }
+        ).open();
     }
 
-    addCssClasses(info: TheoremCalloutInfo) {
-        this.containerEl.classList.forEach((cls, _, list) => {
-            if (cls.startsWith('theorem-callout')) list.remove(cls);
-        });
-        this.containerEl.classList.add("theorem-callout");
-        const resolvedSettings = resolveSettings(undefined, this.plugin, this.file);
-        const profile = this.plugin.extraSettings.profiles[resolvedSettings.profile];
-        if (profile) {
-            for (const tag of profile.meta.tags) {
-                this.containerEl.classList.add("theorem-callout-" + tag);
+    private getLineNumber(): number | null {
+        const block = this.findBlock();
+        if (block) return block.$position.start;
+
+        // Live Preview
+        for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+            const { view } = leaf;
+            if (!(view instanceof MarkdownView) || !isEditingView(view) || view.file?.path !== this.file.path) continue;
+            const cm = view.editor.cm;
+            if (!cm?.contentDOM.contains(this.containerEl)) continue;
+            try {
+                return cm.state.doc.lineAt(cm.posAtDOM(this.containerEl)).number - 1;
+            } catch {
+                return null;
             }
         }
-        this.containerEl.classList.add("theorem-callout-" + info.theoremType);
-        this.containerEl.toggleClass(`theorem-callout-${resolvedSettings.theoremCalloutStyle.toLowerCase()}`, resolvedSettings.theoremCalloutStyle != "Custom");
-        this.containerEl.toggleClass("theorem-callout-font-family-inherit", resolvedSettings.theoremCalloutStyle != "Custom" && resolvedSettings.theoremCalloutFontInherit);
-    }
-
-    removeEditButton() {
-        if (this.editButton) {
-            this.editButton.remove();
-            this.editButton = null;
-        }
-    }
-
-    addEditButton() {
-        if (!this.plugin.extraSettings.showTheoremCalloutEditButton) return;
-        if (this.editButton) return; // already exists
-
-        const button = new ExtraButtonComponent(this.containerEl)
-            .setIcon("settings-2")
-            .setTooltip("Edit theorem callout settings");
-
-        this.editButton = button.extraSettingsEl;
-        this.editButton.addClass("theorem-callout-setting-button");
-
-        button.extraSettingsEl.addEventListener("click", async (ev) => {
-            ev.stopPropagation();
-            const io = getIO(this.plugin, this.file);
-
-            // Make sure to get the line number BEFORE opening the modal!!
-            const lineNumber = this.getLineNumber(ev);
-            if (lineNumber === null) return;
-            const line = await io.getLine(lineNumber);
-
-            new TheoremCalloutModal(this.app, this.plugin, this.file, async (settings) => {
-                if (lineNumber !== undefined) {
-                    await io.setLine(lineNumber, generateTheoremCalloutFirstLine(settings));
-                } else {
-                    new Notice(
-                        `${this.plugin.manifest.name}: Could not find the line number to overwrite. Retry later.`,
-                        5000
-                    )
-                }
-            },
-                "Confirm",
-                "Edit theorem callout settings",
-                readTheoremCalloutSettings(line, this.plugin.extraSettings.excludeExampleCallout)
-            ).open();
-        });
-    }
-
-    getLineNumber(event: MouseEvent): number | null {
-        let lineOffset = 0;
-
-        // handle the embed case
-        if (this.linktext !== null) {
-            const { subpathResult } = resolveLinktext(this.app, this.linktext, this.context.sourcePath) ?? {};
-            if (subpathResult) lineOffset = subpathResult.start.line;
-        }
-
-        const info = this.context.getSectionInfo(this.containerEl);
-        if (info) return lineOffset + info.lineStart;
-
-        const cache = this.app.metadataCache.getFileCache(this.file);
-        if (!cache) return null;
-        const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-        if (!view) return null;
-
-        if (isEditingView(view) && this.file.path === view.file?.path && view.editor.cm) {
-            let sec = getSectionCacheOfDOM(this.containerEl, "callout", view.editor.cm, cache)
-                ?? getSectionCacheFromMouseEvent(event, "callout", view.editor.cm, cache)
-            if (sec) return sec.position.start.line;
-        }
-
-        // What can I do in reading view??
-
         return null;
-    }
-
-    static areDifferentInfo(info1: TheoremCalloutInfo, info2: TheoremCalloutInfo) {
-        return info1.theoremMainTitle !== info2.theoremMainTitle
-            || info1.titleSuffix !== info2.titleSuffix
-            || info1.theoremSubtitleEl?.textContent !== info2.theoremSubtitleEl?.textContent;
     }
 }
 
 
-/** Read TheoremCalloutSettings from the element's attribute. */
-function readSettingsFromEl(calloutEl: HTMLElement): TheoremCalloutSettings | null {
-    let type = calloutEl.getAttribute('data-callout')?.trim().toLowerCase();
-    if (type === undefined) return null;
-
-    const metadata = calloutEl.getAttribute('data-callout-metadata');
-    if (metadata === null) return null;
-
-    if (type === 'math') {
-        // legacy format
-        const settings = JSON.parse(metadata) as TheoremCalloutSettings;
-        // @ts-ignore
-        delete settings['_index']; // do not use the legacy "_index" value
-        return settings;
-    }
-
-    // new format
-    if (type.length <= 4) { // use length to avoid iterating over all the prefixes
-        // convert a prefix to an ID (e.g. "thm" -> "theorem")
-        type = THEOREM_LIKE_ENV_PREFIX_ID_MAP[type as TheoremLikeEnvPrefix];
-    }
-
-    const number = parseTheoremCalloutMetadata(metadata);
-
-    const title = '' // calloutEl.querySelector<HTMLElement>('.callout-title-inner')?.textContent?.trim();
-
-    return { type, number, title }
+/** Read the type and the number from the attributes set by Obsidian. The title is given only for the version-1 format. */
+function readSettingsFromEl(calloutEl: HTMLElement) {
+    return readTheoremCalloutType({
+        type: calloutEl.getAttribute('data-callout') ?? '',
+        metadata: calloutEl.getAttribute('data-callout-metadata') ?? '',
+    });
 }

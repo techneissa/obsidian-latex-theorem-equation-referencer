@@ -1,28 +1,14 @@
-import CrossLinksPlugin from '../main';
+import CrossLinksPlugin from 'main';
 
 /**
- * Track hover link events to display theorem/equation numbers in page previews.
- * This implementation uses native Obsidian events instead of monkey-patching.
+ * Remember the last hovered link, because a hover page preview doesn't tell which part of a note it displays.
+ * See utils/rendered-block.ts.
  */
-export const patchPagePreview = (plugin: CrossLinksPlugin) => {
-    const { app } = plugin;
-
-    // Listen to hover-link event natively
+export const trackHoveredLink = (plugin: CrossLinksPlugin) => {
     plugin.registerEvent(
-        (app.workspace as any).on('hover-link', (event: any) => {
-            // Store the linktext for use in preview rendering
-            if (event && typeof event === 'object' && 'linktext' in event) {
-                plugin.lastHoverLinktext = event.linktext ?? null;
-            }
+        // @ts-ignore: not in the public API
+        plugin.app.workspace.on('hover-link', (event: { linktext?: string }) => {
+            plugin.lastHoverLinktext = event?.linktext ?? null;
         })
     );
-
-    // Clear stale hover linktext when all hover popovers are gone
-    const observer = new MutationObserver(() => {
-        if (!document.querySelector('.hover-popover')) {
-            plugin.lastHoverLinktext = null;
-        }
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
-    plugin.register(() => observer.disconnect());
 }

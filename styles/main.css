@@ -7,14 +7,6 @@
     --table-border-width: 2px;
 }
 
-.editor-suggest-setting-indented-heading {
-    margin-left: var(--size-4-1);
-}
-.editor-suggest-setting-indented-heading + .setting-item,
-.editor-suggest-setting-indented-heading + .setting-item + .setting-item {
-    margin-left: var(--size-4-3);
-}
-
 .math-booster-modal-top {
     padding: var(--size-4-3);
 }
@@ -91,6 +83,10 @@
 .theorem-callout:hover .theorem-callout-setting-button {
     transition: 0s;
     opacity: 1
+}
+
+input.cross-links-invalid {
+    border-color: var(--text-error);
 }
 
 .theorem-callout-font-family-inherit {

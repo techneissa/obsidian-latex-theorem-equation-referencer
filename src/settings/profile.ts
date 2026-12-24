@@ -110,6 +110,23 @@ export const DEFAULT_PROFILES: Record<string, Profile> = {
 };
 
 
+/** Fill in what is missing in the profiles, for example because they were made with an older version. */
+export function completeProfiles(profiles: Record<string, Profile>) {
+    const { body } = DEFAULT_PROFILES["English"]!;
+    for (const id in profiles) {
+        const profile = profiles[id] as Partial<Profile> | null;
+        profiles[id] = {
+            id,
+            meta: { tags: (profile?.meta?.tags ?? []).filter(Boolean) },
+            body: {
+                theorem: { ...body.theorem, ...profile?.body?.theorem },
+                proof: { ...body.proof, ...profile?.body?.proof },
+            }
+        };
+    }
+}
+
+
 export class ManageProfileModal extends Modal {
     constructor(public plugin: CrossLinksPlugin, public helper: MathContextSettingsHelper, public profileSetting: Setting) {
         super(plugin.app);
@@ -119,8 +136,7 @@ export class ManageProfileModal extends Modal {
         let { contentEl } = this;
 
         contentEl.empty();
-        // contentEl.createEl("h4", { text: "Manage profiles" });
-        this.titleEl.setText("Manage profiles");
+        this.titleEl.setText("Manage Profiles");
 
         new Setting(contentEl)
             .setName("Add profile")
@@ -165,12 +181,11 @@ export class ManageProfileModal extends Modal {
         }
     }
 
-    async onClose() {
+    onClose() {
         let { contentEl } = this;
         contentEl.empty();
 
-        await this.plugin.saveSettings();
-        this.plugin.indexManager.trigger('global-settings-updated');
+        this.plugin.applySettings();
 
         this.profileSetting.settingEl.replaceWith(
             this.helper.addProfileSetting(
@@ -183,23 +198,28 @@ export class ManageProfileModal extends Modal {
 
 class EditProfileModal extends Modal {
     settingRefs: Record<TheoremLikeEnvID | ProofSettingKey, Setting>;
+    private originalID: string;
+
     constructor(public profile: Profile, public parent: ManageProfileModal) {
         super(parent.app);
         this.settingRefs = {} as Record<TheoremLikeEnvID | ProofSettingKey, Setting>;
+        this.originalID = profile.id;
     }
 
     onOpen() {
         const { contentEl } = this;
         contentEl.empty();
-        // contentEl.createEl("h4", { text: `Edit profile` });
-        this.titleEl.setText(`Edit profile`);
+        this.titleEl.setText(`Edit Profile`);
 
         new Setting(contentEl)
             .setName("Name")
             .addText((text) => {
                 text.setValue(this.profile.id)
                     .onChange((value) => {
-                        this.profile.id = value;
+                        const id = value.trim();
+                        const isUsable = id !== "" && (id === this.originalID || !(id in this.parent.plugin.extraSettings.profiles));
+                        text.inputEl.toggleClass("cross-links-invalid", !isUsable);
+                        this.profile.id = isUsable ? id : this.originalID;
                     });
             });
 
@@ -209,8 +229,8 @@ class EditProfileModal extends Modal {
             .addText((text) => {
                 text.setValue(this.profile.meta.tags.join(", "))
                     .onChange((value) => {
-                        const tags = value.split(",").map((item) => item.trim());
-                        if (tags.every((tag) => tag.match(/^[a-z\-]+$/) ?? !tag)) {
+                        const tags = value.split(",").map((item) => item.trim()).filter(Boolean);
+                        if (tags.every((tag) => /^[a-z\-]+$/.test(tag))) {
                             this.profile.meta.tags = tags;
                         } else {
                             new Notice("A tag can only contain lower-case alphabets or hyphens.", 5000);
@@ -218,8 +238,7 @@ class EditProfileModal extends Modal {
                     });
             });
 
-        // contentEl.createEl("h5", { text: "Theorem-like environments" });
-        new Setting(contentEl).setName("Theorem-like environments").setHeading();
+        new Setting(contentEl).setName("Theorem-Like Environments").setHeading();
 
         for (const envID of THEOREM_LIKE_ENV_IDs) {
             this.settingRefs[envID] = new Setting(contentEl).setName(envID).addText((text) => {
@@ -230,7 +249,6 @@ class EditProfileModal extends Modal {
             });
         }
 
-        // contentEl.createEl("h5", { text: "Proofs" });
         new Setting(contentEl).setName("Proofs").setHeading();
 
         const prettyNames = [
@@ -251,17 +269,11 @@ class EditProfileModal extends Modal {
             });
         }
 
-        // const linkedProofHeading = contentEl.createEl("h6", {text: "Linked proofs"});
         const linkedProofHeading = new Setting(contentEl)
-        .setName("Linked proofs")
+        .setName("Linked Proofs")
         .setDesc(`For example, you can render \`${DEFAULT_SETTINGS.beginProof}\`@[[link to Theorem 1]] as "${DEFAULT_PROFILES[DEFAULT_SETTINGS.profile]?.body.proof.linkedBeginPrefix ?? ''}Theorem 1${DEFAULT_PROFILES[DEFAULT_SETTINGS.profile]?.body.proof.linkedBeginSuffix ?? ''}".`)
         .setHeading().settingEl;
-        // const linkedProofDesc = contentEl.createDiv({ 
-        //     text: `For example, you can render \`${DEFAULT_SETTINGS.beginProof}\`@[[link to Theorem 1]] as "${DEFAULT_PROFILES[DEFAULT_SETTINGS.profile].body.proof.linkedBeginPrefix}Theorem 1${DEFAULT_PROFILES[DEFAULT_SETTINGS.profile].body.proof.linkedBeginSuffix}".`,
-        //     cls: ["setting-item-description", "math-booster-setting-item-description"],
-        // });
         contentEl.insertBefore(linkedProofHeading, this.settingRefs.linkedBeginPrefix.settingEl);
-        // contentEl.insertBefore(linkedProofDesc, this.settingRefs.linkedBeginPrefix.settingEl);
     }
 
     onClose() {
@@ -294,8 +306,7 @@ class ConfirmProfileDeletionModal extends Modal {
         let { contentEl } = this;
         contentEl.empty();
 
-        // contentEl.createEl("h3", { text: "Delete profile" });
-        this.titleEl.setText("Delete profile");
+        this.titleEl.setText("Delete Profile");
 
         contentEl.createDiv({ text: `Are you sure you want to delete the profile "${this.id}"?` });
         const buttonContainerEl = contentEl.createDiv({ cls: "math-booster-button-container" });
@@ -335,10 +346,9 @@ class AddProfileModal extends Modal {
         let { contentEl } = this;
         contentEl.empty();
 
-        let id: string;
+        let id = "";
 
-        // contentEl.createEl("h3", { text: "Add profile" });
-        this.titleEl.setText("Add profile");
+        this.titleEl.setText("Add Profile");
 
         const addProfileEl = contentEl.createDiv({ cls: "math-booster-add-profile" });
 
@@ -353,16 +363,14 @@ class AddProfileModal extends Modal {
             .setButtonText("Add")
             .setCta()
             .onClick(() => {
-                const newBody = {theorem: {}} as ProfileBody;
-                for (const envID of THEOREM_LIKE_ENV_IDs) {
-                    newBody.theorem[envID] = "";
+                const { profiles } = this.parent.plugin.extraSettings;
+                id = id.trim();
+                if (!id || id in profiles) {
+                    new Notice(id ? `There is already a profile named "${id}".` : "Enter a name for the profile.");
+                    return;
                 }
-                const newProfile = {
-                    id,
-                    meta: { tags: [] },
-                    body: newBody
-                };
-                this.parent.plugin.extraSettings.profiles[id] = newProfile;
+                profiles[id] = { ...structuredClone(DEFAULT_PROFILES["English"]!), id, meta: { tags: [] } };
+                const newProfile = profiles[id]!;
                 new EditProfileModal(newProfile, this.parent).open();
                 this.close();
             });
@@ -390,8 +398,7 @@ class UpdateProfileModal extends Modal {
         let { contentEl } = this;
         contentEl.empty();
 
-        // contentEl.createEl("h3", { text: "Update profiles" });
-        this.titleEl.setText("Update profiles");
+        this.titleEl.setText("Update Profiles");
 
         contentEl.createDiv({ text: `The following ${this.affected.length > 1 ? this.affected.length : ""} local setting${this.affected.length > 1 ? "s are" : " is"} affected by the deletion of profile "${this.deletedID}." Select a new profile to be applied for them.` });
 

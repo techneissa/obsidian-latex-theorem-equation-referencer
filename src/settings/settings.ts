@@ -121,12 +121,7 @@ export interface TheoremCalloutPrivateFields {
     _index?: number;
 }
 
-export interface ImporterSettings {
-    importerNumThreads: number;
-    importerUtilization: number;
-}
-
-export type ExtraSettings = ImporterSettings & {
+export type ExtraSettings = {
     foldDefault: FoldOption;
     noteTitleInTheoremLink: boolean;
     noteTitleInEquationLink: boolean;
@@ -263,8 +258,6 @@ export const DEFAULT_EXTRA_SETTINGS: Required<ExtraSettings> = {
     suggestLeafOption: "Current tab", 
     // projectInfix: " > ",
     // projectSep: "/",
-    importerNumThreads: 2,
-    importerUtilization: 0.75,
     showTheoremCalloutEditButton: false,
     setOnlyTheoremAsMain: false,
     setLabelInModal: false,
@@ -275,3 +268,20 @@ export const DEFAULT_EXTRA_SETTINGS: Required<ExtraSettings> = {
     searchModalRange: 'recent',
     searchModalDvQuery: '',
 };
+
+/** The triggers of the link auto-completion in the editor. */
+export const SUGGESTION_TRIGGERS = ([
+    ["Suggest", "both"],
+    ["TheoremSuggest", "theorem"],
+    ["EquationSuggest", "equation"],
+] as const).flatMap(([name, queryType]) => ([
+    ["", "vault"],
+    ["RecentNotes", "recent"],
+    ["ActiveNote", "active"],
+    ["Dataview", "dataview"],
+] as const).map(([suffix, range]) => ({
+    enable: `enable${name}${suffix}`,
+    trigger: `trigger${name}${suffix}`,
+    queryType,
+    range,
+} as const)));

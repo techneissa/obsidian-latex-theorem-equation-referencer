@@ -15,3 +15,18 @@ export function makeProofElement(which: "begin" | "end", profile: Profile) {
         cls: makeProofClasses(which, profile)
     })
 }
+
+/**
+ * Parse the content of an inline code.
+ * - `\begin{proof}` -> { which: "begin" }
+ * - `\begin{proof}[Solution.]` -> { which: "begin", display: "Solution." }
+ * - `\end{proof}` -> { which: "end" }
+ */
+export function parseProof(code: string, { beginProof, endProof }: { beginProof: string, endProof: string }): { which: "begin" | "end", display?: string } | null {
+    if (endProof && code === endProof) return { which: "end" };
+    if (!beginProof || !code.startsWith(beginProof)) return null;
+    const rest = code.slice(beginProof.length);
+    if (!rest) return { which: "begin" };
+    const display = rest.match(/^\[(.*)\]$/)?.[1];
+    return display !== undefined ? { which: "begin", display } : null;
+}
